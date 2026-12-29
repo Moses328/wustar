@@ -7,8 +7,8 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "2.2.0";
-  const APP_BUILD = "20261230.1";
+  const APP_VERSION = "2.2.1";
+  const APP_BUILD = "20261230.2";
 
   function useHkjcNaming() {
     return state.mode === "hkjc" || (state.mode === "elite" && state.eliteSub === "hkjc_only");
