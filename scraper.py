@@ -896,8 +896,15 @@ class Titan007Engine:
             leagues_map: Dict[str, Dict[str, Any]] = {}
             for m in items:
                 lg = m["league_hk"]
+                lg_cn = m.get("league_cn") or lg
                 if lg not in leagues_map:
-                    leagues_map[lg] = {"name": lg, "color": m["league_color"], "count": 0, "hkjc_count": 0}
+                    leagues_map[lg] = {
+                        "name": lg,
+                        "name_cn": lg_cn,
+                        "color": m["league_color"],
+                        "count": 0,
+                        "hkjc_count": 0,
+                    }
                 leagues_map[lg]["count"] += 1
                 if m.get("is_hkjc"):
                     leagues_map[lg]["hkjc_count"] += 1

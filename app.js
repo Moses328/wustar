@@ -7,8 +7,50 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "2.1.0";
-  const APP_BUILD = "20261229.2";
+  const APP_VERSION = "2.1.1";
+  const APP_BUILD = "20261229.3";
+
+  function useHkjcNaming() {
+    return state.mode === "hkjc" || (state.mode === "elite" && state.eliteSub === "hkjc_only");
+  }
+
+  function teamName(m, side) {
+    if (!m) return "";
+    const hk = side === "home" ? m.home_hk : m.away_hk;
+    const cn = side === "home" ? m.home_cn : m.away_cn;
+    return useHkjcNaming() ? (hk || cn || "") : (cn || hk || "");
+  }
+
+  function teamAltAlias(m, side) {
+    if (!m) return "";
+    const hk = side === "home" ? (m.home_hk || "") : (m.away_hk || "");
+    const cn = side === "home" ? (m.home_cn || "") : (m.away_cn || "");
+    if (!hk || !cn || hk === cn) return "";
+    if (useHkjcNaming()) return `外圍：${cn}`;
+    return m.is_hkjc ? `馬會：${hk}` : "";
+  }
+
+  function leagueName(m) {
+    if (!m) return "";
+    return useHkjcNaming() ? (m.league_hk || m.league_cn || "") : (m.league_cn || m.league_hk || "");
+  }
+
+  function leagueDisplayFromObj(lg) {
+    if (!lg) return "";
+    return useHkjcNaming() ? (lg.name || lg.name_cn || "") : (lg.name_cn || lg.name || "");
+  }
+
+  function localizePredText(text, m) {
+    let out = String(text || "");
+    if (!m || !out || useHkjcNaming()) return out;
+    if (m.home_hk && m.home_cn && m.home_hk !== m.home_cn) {
+      out = out.split(m.home_hk).join(m.home_cn);
+    }
+    if (m.away_hk && m.away_cn && m.away_hk !== m.away_cn) {
+      out = out.split(m.away_hk).join(m.away_cn);
+    }
+    return out;
+  }
 
   function getApiBase() {
     try {
@@ -397,11 +439,11 @@
 
     let list = all.filter((m) => {
       if (q) {
-        const hay = `${m.home_hk} ${m.away_hk} ${m.home_en} ${m.away_en} ${m.league_hk} ${m.hkjc_code}`.toLowerCase();
+        const hay = `${m.home_hk} ${m.away_hk} ${m.home_cn} ${m.away_cn} ${m.home_en} ${m.away_en} ${m.league_hk} ${m.league_cn} ${m.hkjc_code}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
 
-      if (state.outerLeague !== "all" && m.league_hk !== state.outerLeague) return false;
+      if (state.outerLeague !== "all" && m.league_hk !== state.outerLeague && m.league_cn !== state.outerLeague) return false;
 
       if (state.mode === "hkjc") {
         if (!m.is_hkjc) return false;
@@ -442,14 +484,17 @@
   }
 
   function buildLeaguePickerButtonHtml() {
-    const totalLeagues = (state.overview?.leagues || []).length;
+    const leagues = state.overview?.leagues || [];
+    const totalLeagues = leagues.length;
     const isChosen = state.outerLeague !== "all";
+    const chosenObj = isChosen ? leagues.find((l) => l.name === state.outerLeague || l.name_cn === state.outerLeague) : null;
+    const chosenLabel = chosenObj ? leagueDisplayFromObj(chosenObj) : state.outerLeague;
     const clearTag = isChosen
       ? `<span data-clear-league="1" style="margin-left:4px;opacity:.85;font-weight:800" title="清除聯賽篩選">✕</span>`
       : `<span style="opacity:.75">▾</span>`;
     return `
       <button type="button" class="filter-chip tabular ${isChosen ? "is-active" : ""}" data-open-league-picker="1">
-        <span>聯賽：${isChosen ? esc(state.outerLeague) : `全部 (${totalLeagues})`}</span>
+        <span>聯賽：${isChosen ? esc(chosenLabel) : `全部 (${totalLeagues})`}</span>
         ${clearTag}
       </button>`;
   }
@@ -545,7 +590,10 @@
     const allLeagues = state.overview.leagues || [];
     const filtered = allLeagues.filter((lg) => {
       if (state.leagueHkjcOnly && !lg.hkjc_count) return false;
-      if (q && !String(lg.name || "").toLowerCase().includes(q)) return false;
+      if (q) {
+        const hay = `${lg.name || ""} ${lg.name_cn || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
 
@@ -568,7 +616,7 @@
         <button type="button" class="league-item-btn ${state.outerLeague === lg.name ? "is-active" : ""}" data-pick-league="${esc(lg.name)}">
           <span class="league-item-name">
             <span class="league-dot" style="background:${esc(lg.color)}"></span>
-            <span>${esc(lg.name)}</span>
+            <span>${esc(leagueDisplayFromObj(lg))}</span>
           </span>
           <span class="league-item-cnt">
             ${lg.hkjc_count ? `<span style="color:var(--accent-hkjc);font-weight:700">馬${lg.hkjc_count}</span> · ` : ""}${lg.count}
@@ -588,14 +636,18 @@
     const changes = state.overview.recent_changes || [];
 
     if (changes.length > 0) {
+      const byId = new Map((state.overview.matches || []).map((x) => [x.id, x]));
       box.innerHTML = changes
         .map((ch) => {
           const cls = ch.dir === "down" ? "delta-down" : "delta-up";
           const arrow = ch.dir === "down" ? "↓" : "↑";
+          const mm = byId.get(ch.match_id);
+          const lgLabel = mm ? leagueName(mm) : ch.league;
+          const matchLabel = mm ? `${teamName(mm, "home")} vs ${teamName(mm, "away")}` : ch.match;
           return `
             <span class="ticker-item" data-jump-match="${esc(ch.match_id)}">
-              <strong>[${esc(ch.league)}]</strong>
-              <span>${esc(ch.match)}</span>
+              <strong>[${esc(lgLabel)}]</strong>
+              <span>${esc(matchLabel)}</span>
               <span>${esc(ch.market)}</span>
               <span class="${cls}">${fmtOdds(ch.old)} → ${fmtOdds(ch.new)} ${arrow}</span>
               <span style="opacity:.55">${esc(ch.time)}</span>
@@ -620,8 +672,8 @@
           const down = ah.live_home < ah.open_home;
           return `
             <span class="ticker-item" data-jump-match="${esc(m.id)}">
-              <strong>[${esc(m.league_hk)}]</strong>
-              <span>${esc(m.home_hk)} vs ${esc(m.away_hk)}</span>
+              <strong>[${esc(leagueName(m))}]</strong>
+              <span>${esc(teamName(m, "home"))} vs ${esc(teamName(m, "away"))}</span>
               <span>初→即主水</span>
               <span class="${down ? "delta-down" : "delta-up"}">${fmtOdds(ah.open_home)} → ${fmtOdds(ah.live_home)} ${down ? "↓" : "↑"}</span>
             </span>`;
@@ -682,13 +734,17 @@
             ? `<div class="score-box tabular" style="font-size:13px;color:var(--text-secondary)">${esc(m.kickoff)}</div>`
             : `<div class="score-box tabular">${m.home_score} : ${m.away_score}</div>`;
 
+        const dispHome = teamName(m, "home");
+        const dispAway = teamName(m, "away");
+        const dispLeague = leagueName(m);
+
         return `
           <article class="match-row ${isSel ? "is-selected" : ""} ${isFlash ? "is-flashing" : ""}" data-match-id="${esc(m.id)}">
             <div class="row-top">
               <div class="row-meta-left">
                 <span class="league-tag">
                   <span class="league-dot" style="background:${esc(m.league_color)}"></span>
-                  <span>${esc(m.league_hk)}</span>
+                  <span>${esc(dispLeague)}</span>
                 </span>
                 ${m.is_hkjc ? `<span class="hkjc-badge">香港馬會 ${esc(m.hkjc_code)}</span>` : ""}
                 <span class="status-pill tabular ${isLive ? "is-live" : ""}">
@@ -700,9 +756,9 @@
 
             <div class="row-teams">
               <div class="team-side">
-                <div class="team-crest" style="background:${teamColorPair(m.home_hk, m.league_color)}">${esc(teamInitials(m.home_hk, m.home_en))}</div>
+                <div class="team-crest" style="background:${teamColorPair(dispHome, m.league_color)}">${esc(teamInitials(dispHome, m.home_en))}</div>
                 <div class="team-name-wrap">
-                  <span class="team-name">${esc(m.home_hk)}</span>
+                  <span class="team-name">${esc(dispHome)}</span>
                   ${m.home_rank ? `<span class="team-rank tabular">[${esc(m.home_rank)}]</span>` : ""}
                   ${m.home_red > 0 ? `<span class="card-chip red tabular">${m.home_red}</span>` : ""}
                 </div>
@@ -714,9 +770,9 @@
                 <div class="team-name-wrap" style="justify-content:flex-end">
                   ${m.away_red > 0 ? `<span class="card-chip red tabular">${m.away_red}</span>` : ""}
                   ${m.away_rank ? `<span class="team-rank tabular">[${esc(m.away_rank)}]</span>` : ""}
-                  <span class="team-name">${esc(m.away_hk)}</span>
+                  <span class="team-name">${esc(dispAway)}</span>
                 </div>
-                <div class="team-crest" style="background:${teamColorPair(m.away_hk)}">${esc(teamInitials(m.away_hk, m.away_en))}</div>
+                <div class="team-crest" style="background:${teamColorPair(dispAway)}">${esc(teamInitials(dispAway, m.away_en))}</div>
               </div>
             </div>
 
@@ -762,7 +818,7 @@
             </div>
 
             <div class="row-verdict tabular">
-              <span class="verdict-main">AI 推介：<span class="verdict-pick">${esc(pred.ah_pick || "—")}</span> · ${esc(pred.ou_pick || "—")}</span>
+              <span class="verdict-main">AI 推介：<span class="verdict-pick">${esc(localizePredText(pred.ah_pick || "—", m))}</span> · ${esc(pred.ou_pick || "—")}</span>
               <span class="verdict-xg">xG ${pred.xg_home ?? "—"} : ${pred.xg_away ?? "—"}</span>
             </div>
           </article>`;
@@ -795,6 +851,12 @@
     const st = m.status || {};
     const isLive = st.group === "live";
 
+    const dispHome = teamName(m, "home");
+    const dispAway = teamName(m, "away");
+    const dispLeague = leagueName(m);
+    const homeAlias = teamAltAlias(m, "home");
+    const awayAlias = teamAltAlias(m, "away");
+
     const centerMain =
       st.group === "upcoming" || m.home_score == null
         ? esc(m.kickoff)
@@ -806,7 +868,7 @@
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span class="league-tag">
               <span class="league-dot" style="background:${esc(m.league_color)}"></span>
-              <span>${esc(m.league_hk)}</span>
+              <span>${esc(dispLeague)}</span>
             </span>
             ${m.is_hkjc ? `<span class="hkjc-badge">香港馬會足智彩 ${esc(m.hkjc_code)}</span>` : `<span class="status-pill">外圍賽事 #${esc(m.id)}</span>`}
             <span class="status-pill ${isLive ? "is-live" : ""}">${esc(m.date_md)} ${esc(m.kickoff)} · ${esc(st.label)}</span>
@@ -821,10 +883,10 @@
 
         <div class="hero-matchup">
           <div class="hero-team">
-            <div class="hero-crest" style="background:${teamColorPair(m.home_hk, m.league_color)}">${esc(teamInitials(m.home_hk, m.home_en))}</div>
+            <div class="hero-crest" style="background:${teamColorPair(dispHome, m.league_color)}">${esc(teamInitials(dispHome, m.home_en))}</div>
             <div>
-              <div class="hero-team-title">${esc(m.home_hk)}</div>
-              <div class="hero-team-sub">${esc(m.home_en || "")} ${m.home_rank ? `· 排名 #${esc(m.home_rank)}` : ""}</div>
+              <div class="hero-team-title">${esc(dispHome)}</div>
+              <div class="hero-team-sub">${homeAlias ? `${esc(homeAlias)} · ` : ""}${esc(m.home_en || "")} ${m.home_rank ? `· 排名 #${esc(m.home_rank)}` : ""}</div>
             </div>
           </div>
 
@@ -834,10 +896,10 @@
           </div>
 
           <div class="hero-team is-away">
-            <div class="hero-crest" style="background:${teamColorPair(m.away_hk)}">${esc(teamInitials(m.away_hk, m.away_en))}</div>
+            <div class="hero-crest" style="background:${teamColorPair(dispAway)}">${esc(teamInitials(dispAway, m.away_en))}</div>
             <div>
-              <div class="hero-team-title">${esc(m.away_hk)}</div>
-              <div class="hero-team-sub">${m.away_rank ? `排名 #${esc(m.away_rank)} · ` : ""}${esc(m.away_en || "")}</div>
+              <div class="hero-team-title">${esc(dispAway)}</div>
+              <div class="hero-team-sub">${awayAlias ? `${esc(awayAlias)} · ` : ""}${m.away_rank ? `排名 #${esc(m.away_rank)} · ` : ""}${esc(m.away_en || "")}</div>
             </div>
           </div>
         </div>
@@ -909,7 +971,7 @@
       <div class="rec-grid tabular">
         <div class="surface-tile">
           <div class="tile-kicker">讓球亞盤量化重心</div>
-          <div class="tile-main" style="color:var(--accent-cyan)">${esc(pred.ah_pick || "—")}</div>
+          <div class="tile-main" style="color:var(--accent-cyan)">${esc(localizePredText(pred.ah_pick || "—", m))}</div>
           <div class="tile-sub">預估贏盤率 ${pred.ah_prob || 55}% · 即時盤 ${esc(ah.live_line_cn || "—")}</div>
         </div>
 
@@ -921,7 +983,7 @@
 
         <div class="surface-tile">
           <div class="tile-kicker">標準盤首選 & 信心指數</div>
-          <div class="tile-main" style="color:var(--accent-gold)">${esc(pred.verdict_1x2 || "主勝")} · ${pred.confidence || 68}%</div>
+          <div class="tile-main" style="color:var(--accent-gold)">${esc(localizePredText(pred.verdict_1x2 || "主勝", m))} · ${pred.confidence || 68}%</div>
           <div class="tile-sub">${"★".repeat(pred.stars || 4)}${"☆".repeat(5 - (pred.stars || 4))} 綜合六因子評級</div>
         </div>
       </div>
@@ -936,7 +998,7 @@
               (sig) => `
               <li class="signal-item">
                 <span class="signal-bullet"></span>
-                <span>${esc(sig)}</span>
+                <span>${esc(localizePredText(sig, m))}</span>
               </li>`
             )
             .join("")}
@@ -1570,16 +1632,18 @@
     const pl = det.panlu;
     const hs = pl.home_summary || {};
     const as = pl.away_summary || {};
+    const dispHome = teamName(m, "home");
+    const dispAway = teamName(m, "away");
 
     return `
       <div class="two-col-grid tabular">
         <div class="surface-tile">
-          <div class="tile-kicker">${esc(m.home_hk)} · 近 ${hs.count || 0} 場盤路統計</div>
+          <div class="tile-kicker">${esc(dispHome)} · 近 ${hs.count || 0} 場盤路統計</div>
           <div class="tile-main" style="color:var(--accent-cyan)">勝率 ${hs.win_rate ?? 0}% · 贏盤率 ${hs.cover_rate ?? 0}%</div>
           <div class="tile-sub">${hs.wins || 0}勝 ${hs.draws || 0}和 ${hs.losses || 0}負 · 大球率 ${hs.over_rate ?? 0}% · 場均 ${hs.avg_gf ?? 0}入 / ${hs.avg_ga ?? 0}失</div>
         </div>
         <div class="surface-tile">
-          <div class="tile-kicker">${esc(m.away_hk)} · 近 ${as.count || 0} 場盤路統計</div>
+          <div class="tile-kicker">${esc(dispAway)} · 近 ${as.count || 0} 場盤路統計</div>
           <div class="tile-main" style="color:var(--accent-hkjc)">勝率 ${as.win_rate ?? 0}% · 贏盤率 ${as.cover_rate ?? 0}%</div>
           <div class="tile-sub">${as.wins || 0}勝 ${as.draws || 0}和 ${as.losses || 0}負 · 大球率 ${as.over_rate ?? 0}% · 場均 ${as.avg_gf ?? 0}入 / ${as.avg_ga ?? 0}失</div>
         </div>
@@ -1591,12 +1655,12 @@
       </div>
 
       <div class="surface-tile">
-        <div class="tile-kicker" style="margin-bottom:8px">${esc(m.home_hk)} — 近期戰績與亞盤贏輸盤路</div>
+        <div class="tile-kicker" style="margin-bottom:8px">${esc(dispHome)} — 近期戰績與亞盤贏輸盤路</div>
         ${renderPanluTable(pl.home_recent)}
       </div>
 
       <div class="surface-tile">
-        <div class="tile-kicker" style="margin-bottom:8px">${esc(m.away_hk)} — 近期戰績與亞盤贏輸盤路</div>
+        <div class="tile-kicker" style="margin-bottom:8px">${esc(dispAway)} — 近期戰績與亞盤贏輸盤路</div>
         ${renderPanluTable(pl.away_recent)}
       </div>`;
   }
@@ -1609,6 +1673,8 @@
     const lu = det.lineup;
     const inj = det.injuries || { home: [], away: [] };
     const hasPitch = (lu.home_rows && lu.home_rows.length) || (lu.away_rows && lu.away_rows.length);
+    const dispHome = teamName(m, "home");
+    const dispAway = teamName(m, "away");
 
     function renderPitchRows(rows, sideClass, teamLabel) {
       return rows
@@ -1638,18 +1704,18 @@
       ? `
         <div class="tactical-pitch">
           <div style="display:flex;justify-content:space-between;font-size:11.5px;color:#e2e8f0;font-weight:700">
-            <span>${esc(m.home_hk)} ${lu.home_formation ? `(${esc(lu.home_formation)})` : ""} ${lu.home_coach ? `· 主帥 ${esc(lu.home_coach)}` : ""}</span>
+            <span>${esc(dispHome)} ${lu.home_formation ? `(${esc(lu.home_formation)})` : ""} ${lu.home_coach ? `· 主帥 ${esc(lu.home_coach)}` : ""}</span>
             <span>${esc(lu.title || "預計陣容")}（點擊球員睇身高/身價）</span>
           </div>
           <div class="pitch-half">
-            ${renderPitchRows(lu.home_rows || [], "shirt-home", m.home_hk)}
+            ${renderPitchRows(lu.home_rows || [], "shirt-home", dispHome)}
           </div>
           <div class="pitch-midline"></div>
           <div class="pitch-half">
-            ${renderPitchRows(lu.away_rows || [], "shirt-away", m.away_hk)}
+            ${renderPitchRows(lu.away_rows || [], "shirt-away", dispAway)}
           </div>
           <div style="display:flex;justify-content:space-between;font-size:11.5px;color:#e2e8f0;font-weight:700">
-            <span>${esc(m.away_hk)} ${lu.away_formation ? `(${esc(lu.away_formation)})` : ""} ${lu.away_coach ? `· 主帥 ${esc(lu.away_coach)}` : ""}</span>
+            <span>${esc(dispAway)} ${lu.away_formation ? `(${esc(lu.away_formation)})` : ""} ${lu.away_coach ? `· 主帥 ${esc(lu.away_coach)}` : ""}</span>
             <span class="tabular">總身價 €${(lu.away_value_wan_eur / 100).toFixed(1)}M</span>
           </div>
         </div>`
@@ -1661,8 +1727,8 @@
           ? `
         <div class="surface-tile tabular">
           <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:700;margin-bottom:6px">
-            <span style="color:var(--accent-cyan)">${esc(m.home_hk)} 首發身價 €${(lu.home_value_wan_eur / 100).toFixed(2)}M</span>
-            <span style="color:var(--accent-hkjc)">${esc(m.away_hk)} 首發身價 €${(lu.away_value_wan_eur / 100).toFixed(2)}M</span>
+            <span style="color:var(--accent-cyan)">${esc(dispHome)} 首發身價 €${(lu.home_value_wan_eur / 100).toFixed(2)}M</span>
+            <span style="color:var(--accent-hkjc)">${esc(dispAway)} 首發身價 €${(lu.away_value_wan_eur / 100).toFixed(2)}M</span>
           </div>
           <div class="prob-track">
             <div class="prob-seg-home" style="width:${Math.round((lu.home_value_wan_eur * 100) / Math.max(1, lu.home_value_wan_eur + lu.away_value_wan_eur))}%"></div>
@@ -1676,7 +1742,7 @@
 
       <div class="two-col-grid">
         <div class="surface-tile">
-          <div class="tile-kicker" style="margin-bottom:6px">${esc(m.home_hk)} · 傷停與禁賽 (${(inj.home || []).length})</div>
+          <div class="tile-kicker" style="margin-bottom:6px">${esc(dispHome)} · 傷停與禁賽 (${(inj.home || []).length})</div>
           ${
             (inj.home || []).length
               ? inj.home
@@ -1693,7 +1759,7 @@
         </div>
 
         <div class="surface-tile">
-          <div class="tile-kicker" style="margin-bottom:6px">${esc(m.away_hk)} · 傷停與禁賽 (${(inj.away || []).length})</div>
+          <div class="tile-kicker" style="margin-bottom:6px">${esc(dispAway)} · 傷停與禁賽 (${(inj.away || []).length})</div>
           ${
             (inj.away || []).length
               ? inj.away
@@ -1715,13 +1781,13 @@
           ? `
         <div class="two-col-grid">
           <div class="surface-tile">
-            <div class="tile-kicker" style="margin-bottom:5px">${esc(m.home_hk)} 後備名單</div>
+            <div class="tile-kicker" style="margin-bottom:5px">${esc(dispHome)} 後備名單</div>
             <div style="font-size:12px;color:var(--text-secondary);line-height:1.6">
               ${(lu.home_subs || []).map((s) => `${s.number ? `#${esc(s.number)}` : ""}${esc(s.name)}`).join(" · ") || "—"}
             </div>
           </div>
           <div class="surface-tile">
-            <div class="tile-kicker" style="margin-bottom:5px">${esc(m.away_hk)} 後備名單</div>
+            <div class="tile-kicker" style="margin-bottom:5px">${esc(dispAway)} 後備名單</div>
             <div style="font-size:12px;color:var(--text-secondary);line-height:1.6">
               ${(lu.away_subs || []).map((s) => `${s.number ? `#${esc(s.number)}` : ""}${esc(s.name)}`).join(" · ") || "—"}
             </div>
@@ -1773,6 +1839,8 @@
   function renderTabTech(m, det) {
     const rows = det?.tech_stats?.rows || [];
     const cn = m.corners_odds;
+    const dispHome = teamName(m, "home");
+    const dispAway = teamName(m, "away");
 
     const cornerHtml = cn
       ? `
@@ -1826,7 +1894,7 @@
       ${cornerHtml}
       <div class="surface-tile">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-          <span class="tile-kicker">球探技統攻防數據對比（${esc(m.home_hk)} vs ${esc(m.away_hk)}）</span>
+          <span class="tile-kicker">球探技統攻防數據對比（${esc(dispHome)} vs ${esc(dispAway)}）</span>
           <div class="segmented-capsule">
             <button type="button" class="seg-btn ${state.techWindow === "10" ? "is-active" : ""}" data-tech-win="10" style="padding:4px 10px;font-size:11.5px">近10場</button>
             <button type="button" class="seg-btn ${state.techWindow === "3" ? "is-active" : ""}" data-tech-win="3" style="padding:4px 10px;font-size:11.5px">近3場</button>
