@@ -147,59 +147,155 @@
   }
 
   // -------------------------------------------------------------------------
-  // ZERO-LATENCY 1-SECOND SSE + XINQIU SPORTS (新球體育) REAL-TIME SYNC
+  // LIVE SNAPSHOT MODE (實盤快照模式 · 無背景爬蟲 · 一鍵手動更新全部資料)
   // -------------------------------------------------------------------------
-  let isFetchingNow = false;
-  let sseConnected = false;
+  let isUpdatingSnapshot = false;
+  let toastTimer = null;
 
-  function updateAutoCapsule(fetching = false) {
-    const cap = document.getElementById("auto-stream-indicator");
-    const lbl = document.getElementById("auto-countdown-label");
-    if (!cap || !lbl) return;
-    cap.classList.toggle("is-fetching", fetching);
-    if (fetching) {
-      lbl.textContent = "新球秒級同步中…";
-    } else if (state.liveApiAvailable) {
-      lbl.textContent = sseConnected ? "新球實時 1s 同步" : "自動抓取水位中";
-    } else {
-      lbl.textContent = "實盤快照模式";
-    }
+  function showSnapshotToast(msg) {
+    const el = document.getElementById("snapshot-toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.hidden = true;
+    }, 3200);
   }
 
-  async function loadOverview() {
-    if (isFetchingNow) return;
-    isFetchingNow = true;
-    updateAutoCapsule(true);
+  function setSnapshotButtonsBusy(busy) {
+    ["btn-update-snapshot", "btn-mobile-update-snapshot", "btn-hero-update-snapshot"].forEach((id) => {
+      const btn = document.getElementById(id);
+      if (btn) btn.classList.toggle("is-updating", busy);
+    });
+    const lbl = document.getElementById("snapshot-btn-label");
+    if (lbl) lbl.textContent = busy ? "更新中…" : "更新快照";
+  }
+
+  function applySnapshotPayload(snap, highlightChanges = false) {
+    if (!snap || !snap.overview) return false;
+    const prevById = new Map();
+    if (highlightChanges && state.overview && Array.isArray(state.overview.matches)) {
+      state.overview.matches.forEach((m) => prevById.set(m.id, m));
+    }
+
+    state.liveApiAvailable = false;
+    state.detailsCache = Object.assign({}, snap.details || {});
+    state.xinqiuCache = {};
+    state.xinqiuDetailCache = {};
+
+    const snapXq = snap.xinqiu || {};
+    Object.keys(snapXq).forEach((mid) => {
+      Object.keys(snapXq[mid]).forEach((k) => {
+        const payload = snapXq[mid][k];
+        state.xinqiuCache[`${mid}_${k}`] = payload;
+        if (payload.all_details) {
+          Object.keys(payload.all_details).forEach((oid) => {
+            state.xinqiuDetailCache[`${mid}_${k}_${oid}`] = payload.all_details[oid];
+          });
+        } else if (payload.default_odds_id && payload.default_ticks) {
+          state.xinqiuDetailCache[`${mid}_${k}_${payload.default_odds_id}`] = payload.default_ticks;
+        }
+      });
+    });
+
+    if (highlightChanges && prevById.size > 0) {
+      let changedCount = 0;
+      (snap.overview.matches || []).forEach((m) => {
+        const old = prevById.get(m.id);
+        if (!old) return;
+        const oAh = old.odds?.ah || {};
+        const nAh = m.odds?.ah || {};
+        if (
+          oAh.live_home !== nAh.live_home ||
+          oAh.live_line !== nAh.live_line ||
+          old.home_score !== m.home_score ||
+          old.away_score !== m.away_score
+        ) {
+          state.flashingIds.add(m.id);
+          changedCount += 1;
+        }
+      });
+      if (changedCount > 0) {
+        setTimeout(() => {
+          state.flashingIds.clear();
+          renderMatchStream();
+        }, 1800);
+      }
+    }
+
+    applyOverviewData(snap.overview);
+    return true;
+  }
+
+  function loadInitialSnapshot() {
+    if (window.__YUCE_SNAPSHOT__ && window.__YUCE_SNAPSHOT__.overview) {
+      applySnapshotPayload(window.__YUCE_SNAPSHOT__, false);
+      return;
+    }
+    refreshLiveSnapshot(false);
+  }
+
+  async function fetchFreshSnapshotJs() {
+    const res = await fetch(`./live_snapshot.js?t=${Date.now()}`, { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const txt = await res.text();
+    const eqIdx = txt.indexOf("=");
+    if (eqIdx < 0) throw new Error("Invalid snapshot format");
+    const jsonStr = txt.slice(eqIdx + 1).trim().replace(/;\s*$/, "");
+    const snap = JSON.parse(jsonStr);
+    window.__YUCE_SNAPSHOT__ = snap;
+    return snap;
+  }
+
+  async function refreshLiveSnapshot(showFeedback = true) {
+    if (isUpdatingSnapshot) return;
+    isUpdatingSnapshot = true;
+    setSnapshotButtonsBusy(true);
+
+    let updatedSnap = null;
+    let sourceLabel = "實盤快照";
 
     try {
-      const res = await fetch(apiUrl("/api/matches"), { method: "GET", cache: "no-store" });
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const data = await res.json();
-      state.liveApiAvailable = true;
-      applyOverviewData(data);
-    } catch (_err) {
-      if (!state.overview && window.__YUCE_SNAPSHOT__ && window.__YUCE_SNAPSHOT__.overview) {
-        state.liveApiAvailable = false;
-        Object.assign(state.detailsCache, window.__YUCE_SNAPSHOT__.details || {});
-        const snapXq = window.__YUCE_SNAPSHOT__.xinqiu || {};
-        Object.keys(snapXq).forEach((mid) => {
-          Object.keys(snapXq[mid]).forEach((k) => {
-            const payload = snapXq[mid][k];
-            state.xinqiuCache[`${mid}_${k}`] = payload;
-            if (payload.all_details) {
-              Object.keys(payload.all_details).forEach((oid) => {
-                state.xinqiuDetailCache[`${mid}_${k}_${oid}`] = payload.all_details[oid];
-              });
-            } else if (payload.default_odds_id && payload.default_ticks) {
-              state.xinqiuDetailCache[`${mid}_${k}_${payload.default_odds_id}`] = payload.default_ticks;
-            }
-          });
+      // 1. If a snapshot server is reachable (local or custom API), request an on-demand fresh export
+      try {
+        const res = await fetch(apiUrl("/api/snapshot-refresh"), {
+          method: "POST",
+          cache: "no-store",
         });
-        applyOverviewData(window.__YUCE_SNAPSHOT__.overview);
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.overview) {
+            updatedSnap = data;
+            window.__YUCE_SNAPSHOT__ = data;
+            sourceLabel = "即時重整實盤快照";
+          }
+        }
+      } catch (_apiErr) {}
+
+      // 2. Fallback: fetch the latest live_snapshot.js from GitHub Pages / static host with cache busting
+      if (!updatedSnap) {
+        updatedSnap = await fetchFreshSnapshotJs();
+        sourceLabel = "最新實盤快照";
+      }
+
+      applySnapshotPayload(updatedSnap, true);
+      if (showFeedback) {
+        const total = updatedSnap.overview?.counts?.total_outer || 0;
+        const hkjc = updatedSnap.overview?.counts?.hkjc_total || 0;
+        const ts = updatedSnap.overview?.updated_at || "";
+        showSnapshotToast(`已更新${sourceLabel} · 共 ${total} 場（馬會 ${hkjc} 場）· ${ts}`);
+      }
+    } catch (_err) {
+      if (window.__YUCE_SNAPSHOT__ && window.__YUCE_SNAPSHOT__.overview) {
+        applySnapshotPayload(window.__YUCE_SNAPSHOT__, false);
+      }
+      if (showFeedback) {
+        showSnapshotToast("已重新載入當前實盤快照資料");
       }
     } finally {
-      isFetchingNow = false;
-      updateAutoCapsule(false);
+      isUpdatingSnapshot = false;
+      setSnapshotButtonsBusy(false);
     }
   }
 
@@ -207,13 +303,7 @@
     state.overview = data;
     const statusLbl = document.getElementById("sync-status-label");
     if (statusLbl) {
-      const modeTag = state.liveApiAvailable ? "新球體育 1 秒級實時同步" : "新球體育實盤快照";
-      const dbSt = data.db_stats;
-      const dbBadge =
-        dbSt && dbSt.total_matches
-          ? ` · SQLite ${dbSt.total_matches}場/${dbSt.total_odds_snapshots || 0}快照`
-          : "";
-      statusLbl.textContent = `${modeTag} · ${data.updated_at || ""}${dbBadge}`;
+      statusLbl.textContent = `實盤快照模式 · ${data.updated_at || ""}`;
     }
 
     const c = data.counts || {};
@@ -372,14 +462,7 @@
     if (msg.updated_at) {
       state.overview.updated_at = msg.updated_at;
       const statusLbl = document.getElementById("sync-status-label");
-      if (statusLbl) {
-        const dbSt = state.overview.db_stats;
-        const dbBadge =
-          dbSt && dbSt.total_matches
-            ? ` · SQLite ${dbSt.total_matches}場/${dbSt.total_odds_snapshots || 0}快照`
-            : "";
-        statusLbl.textContent = `新球體育 1 秒級實時同步 · ${msg.updated_at}${dbBadge}`;
-      }
+      if (statusLbl) statusLbl.textContent = `新球體育 1 秒級實時同步 · ${msg.updated_at}`;
     }
     const patches = msg.patches || [];
     const byId = new Map(state.overview.matches.map((m, i) => [m.id, i]));
@@ -887,10 +970,13 @@
             ${m.ht_score ? `<span>(半場 ${esc(m.ht_score)})</span>` : ""}
             ${m.home_corner != null ? `<span>角球 ${m.home_corner}-${m.away_corner}</span>` : ""}
           </div>
-          <span class="auto-stream-capsule tabular" style="height:27px;font-size:11px;padding:0 10px">
-            <span class="live-dot"></span>
-            <span>${state.loadingDetailId === m.id ? "自動爬取球探中…" : "水位自動追蹤中"}</span>
-          </span>
+          <button type="button" id="btn-hero-update-snapshot" class="snapshot-update-btn tabular" style="height:28px;font-size:11px;padding:0 10px">
+            <svg class="snap-spin-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+              <polyline points="21 3 21 9 15 9"></polyline>
+            </svg>
+            <span>更新快照</span>
+          </button>
         </div>
 
         <div class="hero-matchup">
@@ -930,9 +1016,9 @@
         </div>
       </div>`;
 
-    const refreshBtn = document.getElementById("btn-refresh-this-match");
-    if (refreshBtn) {
-      refreshBtn.onclick = () => ensureMatchDetail(m.id, true);
+    const heroSnapBtn = document.getElementById("btn-hero-update-snapshot");
+    if (heroSnapBtn) {
+      heroSnapBtn.onclick = () => refreshLiveSnapshot(true);
     }
 
     // Highlight active tab button
@@ -1162,7 +1248,6 @@
           <button type="button" class="filter-chip ${state.oddsChartMarket === "eu" ? "is-active" : ""}" data-chart-mkt="eu">勝平負</button>
           <button type="button" class="filter-chip ${state.oddsChartMarket === "xq2" ? "is-active" : ""}" data-chart-mkt="xq2">角球讓球</button>
           <button type="button" class="filter-chip ${state.oddsChartMarket === "xq3" ? "is-active" : ""}" data-chart-mkt="xq3">角球大小</button>
-          <button type="button" class="filter-chip hkjc-chip ${state.oddsChartMarket === "sqlite" ? "is-active" : ""}" data-chart-mkt="sqlite">SQLite 防洩漏快照</button>
         </div>
         ${
           xqMeta
@@ -1174,49 +1259,6 @@
             : ""
         }
       </div>`;
-
-    if (state.oddsChartMarket === "sqlite") {
-      const snaps = det?.sqlite_snapshots || [];
-      return `
-        <div class="surface-tile" style="display:flex;flex-direction:column;gap:10px">
-          ${marketBarHtml}
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-            <span class="tile-kicker tabular">SQLite 賽前防未來數據洩漏快照庫 (odds_snapshots)</span>
-            <span class="hkjc-badge tabular">共 ${snaps.length} 筆入庫快照</span>
-          </div>
-          <div style="font-size:11.5px;color:var(--text-secondary);line-height:1.5">
-            僅於開賽前 (<code class="tabular">recorded_at &lt; kickoff_time</code>) 且盤口未封盤時寫入；數值變動或超過指定間隔方新增快照，杜絕滾球與賽後數據污染預測模型。
-          </div>
-          <div class="ticks-scroll-wrap tabular">
-            ${
-              snaps.length
-                ? `
-              <table class="data-table">
-                <thead>
-                  <tr><th>莊家</th><th>市場</th><th>盤口線</th><th>主/大賠率</th><th>和局</th><th>客/細賠率</th><th>入庫時間</th></tr>
-                </thead>
-                <tbody>
-                  ${snaps
-                    .map(
-                      (s) => `
-                    <tr>
-                      <td><strong>${esc(s.bookmaker)}</strong></td>
-                      <td><span class="res-tag ${s.market_type === "1X2" ? "res-draw" : "res-win"}">${esc(s.market_type)}</span></td>
-                      <td>${esc(s.line)}</td>
-                      <td><strong>${fmtOdds(s.home_or_over_odds)}</strong></td>
-                      <td>${s.draw_odds != null ? fmtOdds(s.draw_odds) : "—"}</td>
-                      <td><strong>${fmtOdds(s.away_or_under_odds)}</strong></td>
-                      <td style="color:var(--text-tertiary);font-size:11px">${esc(String(s.recorded_at || "").slice(5, 19))}</td>
-                    </tr>`
-                    )
-                    .join("")}
-                </tbody>
-              </table>`
-                : `<div style="padding:22px 12px;text-align:center;color:var(--text-tertiary);font-size:12px">此場賽事於本次啟動前已開賽或完場，賽前防洩漏閘門已自動攔截賽後賠率寫入（請選擇「未開賽」場次檢視賽前快照）。</div>`
-            }
-          </div>
-        </div>`;
-    }
 
     // --- MODE A: XINQIU SPORTS SPLIT-PANE 公司 | 詳細變化 ---
     if (xqMeta) {
@@ -2519,8 +2561,16 @@
     });
   }
 
+  const topSnapBtn = document.getElementById("btn-update-snapshot");
+  if (topSnapBtn) {
+    topSnapBtn.addEventListener("click", () => refreshLiveSnapshot(true));
+  }
+  const mobSnapBtn = document.getElementById("btn-mobile-update-snapshot");
+  if (mobSnapBtn) {
+    mobSnapBtn.addEventListener("click", () => refreshLiveSnapshot(true));
+  }
+
   bindGlobalEvents();
   initVersionAutoUpdater();
-  loadOverview();
-  connectLiveStream();
+  loadInitialSnapshot();
 })();

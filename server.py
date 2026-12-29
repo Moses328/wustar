@@ -134,9 +134,17 @@ class YuceRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/api/refresh":
-            payload = engine.sync_all_matches(force_hkjc_refresh=True)
-            self._send_json(payload)
+        if parsed.path in ("/api/refresh", "/api/snapshot-refresh"):
+            try:
+                engine.sync_all_matches(force_hkjc_refresh=True)
+                out_file = export_static_snapshot()
+                with open(out_file, "r", encoding="utf-8") as f:
+                    raw = f.read()
+                json_txt = raw.split("=", 1)[1].strip().rstrip(";")
+                snap = json.loads(json_txt)
+                self._send_json(snap)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
             return
         self._send_json({"error": "Not found"}, status=404)
 
@@ -266,28 +274,20 @@ def main() -> None:
     parser.add_argument("--export-snapshot", action="store_true")
     args = parser.parse_args()
 
-    print("[yuce] Initial live sync from Xinqiu/Titan007 (新球體育) & HKJC (香港馬會)...", flush=True)
-    t0 = time.time()
-    ov = engine.sync_all_matches()
-    print(
-        f"[yuce] Synced {ov['counts']['total_outer']} outer matches "
-        f"({ov['counts']['hkjc_total']} HKJC matches) in {time.time() - t0:.2f}s.",
-        flush=True,
-    )
-
     if args.export_snapshot:
+        print("[yuce] Exporting on-demand live snapshot...", flush=True)
+        t0 = time.time()
+        ov = engine.sync_all_matches()
         out_file = export_static_snapshot()
-        print(f"[yuce] Snapshot exported to {out_file}", flush=True)
+        print(
+            f"[yuce] Snapshot exported ({ov['counts']['total_outer']} outer, "
+            f"{ov['counts']['hkjc_total']} HKJC) to {out_file} in {time.time() - t0:.2f}s.",
+            flush=True,
+        )
         return
 
-    delta_poller = threading.Thread(target=fast_1s_delta_poller, daemon=True)
-    delta_poller.start()
-
-    full_poller = threading.Thread(target=background_poller, args=(30,), daemon=True)
-    full_poller.start()
-
     httpd = ThreadingHTTPServer((args.host, args.port), YuceRequestHandler)
-    print(f"[yuce] Live 1s-delta server listening on http://{args.host}:{args.port}", flush=True)
+    print(f"[yuce] Live Snapshot Server listening on http://{args.host}:{args.port} (no background crawler)", flush=True)
     httpd.serve_forever()
 
 
