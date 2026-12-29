@@ -6,45 +6,66 @@ water levels, multi-bookmaker feeds (Crown, Bet365, Macauslot, SBO, Ladbrokes, E
 recent form & H2H panlu records, tactical pitch lineups, player market values, injuries, and tech stats.
 """
 
+import argparse
 import concurrent.futures
 import datetime
 import html as html_lib
 import json
+import logging
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from crawler import (
+    BOOKMAKERS,
+    HK_TZ,
+    FetchError,
+    MatchRecord,
+    OddsSnapshot,
+    ScraperConfig,
+    SQLiteStorage,
+    TitanFetcher,
+    build_hkjc_snapshot,
+    clean_text,
+    parse_archive_html_matches,
+    parse_bfdata_matches,
+    parse_goal_xml_odds,
+)
+from crawler.config import (
+    CHANGE2_UT_ENDPOINT,
+    CH_SB_CORNER_ENDPOINT,
+    CH_SB_ODDS_ENDPOINT,
+    SB_CORNER_ENDPOINT,
+    SB_ODDS_ENDPOINT,
+)
+from crawler.parser import parse_kickoff_iso
 from predictor import compute_prediction, format_handicap_cn, format_ou_cn
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Referer": "https://live.titan007.com/",
-    "Accept-Language": "zh-HK,zh-TW;q=0.9,zh;q=0.8,en;q=0.7",
-}
+logger = logging.getLogger("yuce.scraper")
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(ROOT_DIR, "data")
+LOG_DIR = os.path.join(ROOT_DIR, "logs")
 DB_PATH = os.path.join(DATA_DIR, "yuce_odds.db")
+LOG_PATH = os.path.join(LOG_DIR, "scraper.log")
 
 BOOKMAKER_XML_MAP = {
-    "crown": (3, "皇冠 Crown"),
-    "bet365": (8, "Bet365"),
-    "macauslot": (1, "澳彩 Macauslot"),
-    "sbo": (31, "利記 SBOBET"),
-    "ladbrokes": (4, "立博 Ladbrokes"),
-    "easybets": (12, "易勝博 Easybets"),
-    "vcbet": (14, "韋德 VCbet"),
-    "tenbet": (22, "10BET"),
-    "yinghe": (35, "盈禾 Yinghe"),
-    "eighteenbet": (42, "18Bet"),
+    "crown": (3, "皇冠 Crown", "Crown"),
+    "bet365": (8, "Bet365", "Bet365"),
+    "macauslot": (1, "澳彩 Macauslot", "Macauslot"),
+    "sbo": (31, "利記 SBOBET", "Sbobet"),
+    "ladbrokes": (4, "立博 Ladbrokes", "Ladbrokes"),
+    "easybets": (12, "易勝博 Easybets", "Easybets"),
+    "vcbet": (14, "韋德 VCbet", "Vcbet"),
+    "tenbet": (22, "10BET", "10BET"),
+    "yinghe": (35, "盈禾 Yinghe", "Wewbet"),
+    "eighteenbet": (42, "18Bet", "18Bet"),
 }
 
 FOCUS_LEAGUE_KEYWORDS = (
@@ -128,6 +149,25 @@ TERM_S2HK = [
 ]
 
 
+def configure_scraper_logging(log_path: str = LOG_PATH, verbose_console: bool = False) -> None:
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    root_logger = logging.getLogger()
+    if not any(isinstance(h, logging.FileHandler) for h in root_logger.handlers):
+        fh = logging.FileHandler(log_path, encoding="utf-8")
+        fh.setLevel(logging.INFO)
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s - %(message)s"))
+        root_logger.addHandler(fh)
+    if verbose_console and not any(
+        isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+        for h in root_logger.handlers
+    ):
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setLevel(logging.INFO)
+        sh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s - %(message)s"))
+        root_logger.addHandler(sh)
+    root_logger.setLevel(logging.INFO)
+
+
 def _safe_float(val: Any) -> Optional[float]:
     if val is None or val == "":
         return None
@@ -146,30 +186,39 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
-def _http_get(url: str, timeout: float = 7.5, extra_headers: Optional[Dict[str, str]] = None) -> bytes:
-    hdrs = dict(HEADERS)
-    if extra_headers:
-        hdrs.update(extra_headers)
-    req = urllib.request.Request(url, headers=hdrs)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
-
-
 class Titan007Engine:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        config: Optional[ScraperConfig] = None,
+        polite_delay: bool = False,
+    ) -> None:
         os.makedirs(DATA_DIR, exist_ok=True)
+        os.makedirs(LOG_DIR, exist_ok=True)
+        configure_scraper_logging(LOG_PATH, verbose_console=polite_delay)
+
+        self.config = config or ScraperConfig(
+            db_path=Path(DB_PATH),
+            log_path=Path(LOG_PATH),
+            polite_delay_enabled=polite_delay,
+        )
+        self.db_path = str(self.config.db_path)
         self._db_lock = threading.Lock()
         self._state_lock = threading.RLock()
+
+        self.fetcher = TitanFetcher(self.config)
+        self.storage = SQLiteStorage(self.config.db_path, lock=self._db_lock)
         self._init_db()
 
         self.simp_to_hk: Dict[str, str] = {}
         self.matches: Dict[str, Dict[str, Any]] = {}
+        self._match_records: Dict[str, MatchRecord] = {}
         self.match_order: List[str] = []
         self.match_date_label: str = ""
         self.last_sync_epoch: float = 0.0
         self.last_sync_iso: str = ""
         self.sync_count: int = 0
         self.recent_changes: List[Dict[str, Any]] = []
+        self.last_db_write_summary: Dict[str, int] = {}
 
         # Per-match 1x2d header cache: match_id -> (fetched_ts, parsed_dict)
         self._1x2_header_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
@@ -181,10 +230,28 @@ class Titan007Engine:
         # SSE subscribers
         self._subscribers: List[Any] = []
 
+    def _get_text(
+        self,
+        url: str,
+        timeout: float = 8.0,
+        extra_headers: Optional[Dict[str, str]] = None,
+        force_encoding: Optional[str] = None,
+        max_retries: Optional[int] = None,
+    ) -> str:
+        return self.fetcher.get_text(
+            url,
+            timeout=timeout,
+            extra_headers=extra_headers,
+            force_encoding=force_encoding,
+            max_retries=max_retries,
+        )
+
     def _init_db(self) -> None:
         with self._db_lock:
-            conn = sqlite3.connect(DB_PATH)
+            conn = sqlite3.connect(self.db_path, timeout=10.0)
             try:
+                conn.execute("PRAGMA journal_mode = WAL;")
+                conn.execute("PRAGMA busy_timeout = 5000;")
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS odds_ticks (
@@ -219,7 +286,7 @@ class Titan007Engine:
 
     def _load_persisted_hkjc_cache(self) -> None:
         with self._db_lock:
-            conn = sqlite3.connect(DB_PATH)
+            conn = sqlite3.connect(self.db_path, timeout=10.0)
             try:
                 cur = conn.execute("SELECT match_id, fetched_ts, payload_json FROM hkjc_header_cache")
                 for mid, fts, pjson in cur.fetchall():
@@ -247,7 +314,14 @@ class Titan007Engine:
     def _hkt_now() -> datetime.datetime:
         return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
 
-    def _compute_status_info(self, status_code: int, ts_field: str, kickoff_hm: str) -> Dict[str, Any]:
+    def _compute_status_info(
+        self,
+        status_code: int,
+        ts_field: str,
+        kickoff_hm: str,
+        date_md: str = "",
+        year_str: str = "",
+    ) -> Dict[str, Any]:
         status_map = {
             0: ("upcoming", "未開賽"),
             1: ("live", "上半場"),
@@ -264,20 +338,24 @@ class Titan007Engine:
         }
         group, label = status_map.get(status_code, ("upcoming", "未開賽"))
         minute_str = ""
-        kickoff_epoch = 0
+        kickoff_iso = parse_kickoff_iso(kickoff_hm, date_md, year_str, ts_field)
+        try:
+            kickoff_epoch = int(datetime.datetime.fromisoformat(kickoff_iso).timestamp())
+        except ValueError:
+            kickoff_epoch = 0
 
         if ts_field:
             parts = [p.strip() for p in ts_field.split(",")]
             if len(parts) >= 6:
                 try:
                     yr = int(parts[0])
-                    # Titan007 bfdata uses JS 0-indexed month (11 = December)
+                    # Titan007 bfdata uses JS 0-indexed month (11 = December) for half-start clock
                     mo_raw = int(parts[1])
                     mo = mo_raw + 1 if 0 <= mo_raw <= 11 else max(1, min(12, mo_raw))
                     dy, hh, mm, ss = int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5])
-                    tz_hk = datetime.timezone(datetime.timedelta(hours=8))
-                    dt = datetime.datetime(yr, mo, dy, hh, mm, ss, tzinfo=tz_hk)
-                    kickoff_epoch = int(dt.timestamp())
+                    dt = datetime.datetime(yr, mo, dy, hh, mm, ss, tzinfo=HK_TZ)
+                    if not kickoff_epoch:
+                        kickoff_epoch = int(dt.timestamp())
                     now_hk = self._hkt_now()
                     elapsed_min = int((now_hk - dt).total_seconds() // 60)
                     if status_code == 1:
@@ -302,16 +380,16 @@ class Titan007Engine:
             "label": label,
             "minute": minute_str,
             "kickoff_hm": kickoff_hm,
+            "kickoff_iso": kickoff_iso,
             "kickoff_epoch": kickoff_epoch,
         }
 
     # ------------------------------------------------------------------
     # 1. BULK DAILY OUTER-MARKET SCRAPER (bfdata_ut.js + sbOdds + goal XMLs + sbCorner)
     # ------------------------------------------------------------------
-    def _fetch_bfdata(self) -> Tuple[str, List[Dict[str, Any]]]:
-        ts_ms = int(time.time() * 1000)
-        raw = _http_get(f"https://bf.titan007.com/vbsxml/bfdata_ut.js?r=007{ts_ms}", timeout=8.5)
-        txt = raw.decode("utf-8", errors="ignore")
+    def _fetch_bfdata(self) -> Tuple[str, List[Dict[str, Any]], List[MatchRecord]]:
+        txt = self.fetcher.fetch_live_matches_js()
+        normalized_records = parse_bfdata_matches(txt, prefer_traditional=True)
 
         m_date = re.search(r'var\s+matchdate="([^"]+)"', txt)
         date_label = m_date.group(1) if m_date else self._hkt_now().strftime("%m月%d日")
@@ -324,20 +402,20 @@ class Titan007Engine:
             if len(cols) < 39:
                 continue
             mid = cols[0].strip()
-            if not mid.isdigit():
+            if not mid.isdigit() or mid == "0":
                 continue
 
-            lg_cn = cols[2].strip()
-            lg_hk = (cols[3].strip() or lg_cn)
-            lg_en = cols[4].strip()
+            lg_cn = clean_text(cols[2])
+            lg_hk = clean_text(cols[3]) or lg_cn
+            lg_en = clean_text(cols[4])
 
-            home_cn = re.sub(r"<[^>]+>", "", cols[5]).strip()
-            home_hk = re.sub(r"<[^>]+>", "", cols[6]).strip() or home_cn
-            home_en = cols[7].strip()
+            home_cn = clean_text(cols[5])
+            home_hk = clean_text(cols[6]) or home_cn
+            home_en = clean_text(cols[7])
 
-            away_cn = re.sub(r"<[^>]+>", "", cols[8]).strip()
-            away_hk = re.sub(r"<[^>]+>", "", cols[9]).strip() or away_cn
-            away_en = cols[10].strip()
+            away_cn = clean_text(cols[8])
+            away_hk = clean_text(cols[9]) or away_cn
+            away_en = clean_text(cols[10])
 
             # Register Simplified -> HK Cantonese mappings
             if lg_cn and lg_hk:
@@ -348,7 +426,15 @@ class Titan007Engine:
                 self.simp_to_hk[away_cn] = away_hk
 
             status_code = _safe_int(cols[13], 0)
-            st_info = self._compute_status_info(status_code, cols[12], cols[11].strip())
+            date_md = cols[36].strip() if len(cols) > 36 else ""
+            year_str = cols[43].strip() if len(cols) > 43 else ""
+            st_info = self._compute_status_info(
+                status_code,
+                cols[12],
+                cols[11].strip(),
+                date_md=date_md,
+                year_str=year_str,
+            )
 
             home_rank = re.sub(r"[^0-9]", "", cols[22]) if len(cols) > 22 else ""
             away_rank = re.sub(r"[^0-9]", "", cols[23]) if len(cols) > 23 else ""
@@ -368,11 +454,13 @@ class Titan007Engine:
                     "away_en": away_en,
                     "home_team_id": cols[37].strip() if len(cols) > 37 else "",
                     "away_team_id": cols[38].strip() if len(cols) > 38 else "",
-                    "date_md": cols[36].strip() if len(cols) > 36 else "",
+                    "date_md": date_md,
+                    "year": year_str,
                     "kickoff": cols[11].strip(),
+                    "kickoff_iso": st_info["kickoff_iso"],
                     "status": st_info,
-                    "home_score": _safe_int(cols[14], 0) if status_code != 0 else None,
-                    "away_score": _safe_int(cols[15], 0) if status_code != 0 else None,
+                    "home_score": _safe_int(cols[14], 0) if status_code not in (0, -10, -11, -14) else None,
+                    "away_score": _safe_int(cols[15], 0) if status_code not in (0, -10, -11, -14) else None,
                     "ht_score": f"{cols[16]}-{cols[17]}" if (cols[16] != "" and cols[17] != "") else "",
                     "home_red": _safe_int(cols[18], 0),
                     "away_red": _safe_int(cols[19], 0),
@@ -387,13 +475,19 @@ class Titan007Engine:
                     "bf_ou_hint": _safe_float(cols[46]) if len(cols) > 46 else None,
                 }
             )
-        return date_label, parsed
+        return date_label, parsed, normalized_records
 
     def _fetch_sb_odds(self) -> Dict[str, Dict[str, Any]]:
-        ts_ms = int(time.time() * 1000)
-        raw = _http_get(f"https://live.titan007.com/vbsxml/sbOddsData.js?r=007{ts_ms}", timeout=8.0)
-        txt = raw.decode("utf-8", errors="ignore")
         out: Dict[str, Dict[str, Any]] = {}
+        try:
+            txt = self.fetcher.get_text(
+                SB_ODDS_ENDPOINT,
+                params=self.fetcher.cache_buster(),
+                timeout=8.5,
+            )
+        except FetchError as exc:
+            logger.warning("Failed to fetch sbOddsData.js: %s", exc)
+            return out
 
         for m in re.finditer(r"sData\[(\d+)\]\s*=\s*(\[\[.*?\]\]);", txt):
             mid = m.group(1)
@@ -462,61 +556,81 @@ class Titan007Engine:
                     "open_line": ht_ou[1] if len(ht_ou) > 1 else None,
                     "live_line": ht_ou[4] if len(ht_ou) > 4 else None,
                     "live_over": ht_ou[3] if len(ht_ou) > 3 else None,
-                    "live_under": ht_ou[5] if len(ht_ou) > 5 else None,
+                    "live_under": ht_ou[5] if len(ht_ou) > 4 else None,
                 },
             }
         return out
 
-    def _fetch_single_goal_xml(self, key: str, cid: int, label: str) -> Tuple[str, Dict[str, Dict[str, Any]]]:
-        ts_ms = int(time.time() * 1000)
+    def _fetch_single_goal_xml(
+        self,
+        key: str,
+        cid: int,
+        label: str,
+        canonical_name: str,
+    ) -> Tuple[str, str, str, datetime.datetime, Dict[str, Dict[str, Any]]]:
         res: Dict[str, Dict[str, Any]] = {}
+        xml_txt = ""
+        fetched_at = self._hkt_now()
         try:
-            raw = _http_get(f"https://live.titan007.com/vbsxml/goal{cid}.xml?r=007{ts_ms}", timeout=6.5)
-            if not raw:
-                return key, res
-            root = ET.fromstring(raw.decode("utf-8", errors="ignore"))
+            xml_txt = self.fetcher.fetch_bookmaker_odds_xml(cid)
+            fetched_at = self._hkt_now()
+            if not xml_txt:
+                return key, canonical_name, "", fetched_at, res
+            root = ET.fromstring(xml_txt)
             for m_node in root.findall(".//m"):
                 if not m_node.text:
                     continue
                 d = m_node.text.split(",")
-                if len(d) < 13:
+                if len(d) < 17:
                     continue
                 mid = d[0].strip()
-                ah_line = _safe_float(d[2])
-                ah_h = _safe_float(d[3])
-                ah_a = _safe_float(d[4])
-                eu_h = _safe_float(d[6])
-                eu_d = _safe_float(d[7])
-                eu_a = _safe_float(d[8])
-                ou_line = _safe_float(d[10])
-                ou_o = _safe_float(d[11])
-                ou_u = _safe_float(d[12])
-                open_ah_line = _safe_float(d[-2]) if len(d) >= 16 else ah_line
-                open_ou_line = _safe_float(d[-1]) if len(d) >= 16 else ou_line
+                ah_closed = d[14].strip() != "0"
+                eu_closed = d[15].strip() != "0"
+                ou_closed = d[16].strip() != "0"
+                is_running = (d[13].strip() == "2") or (len(d) > 17 and d[17].strip() == "3")
+
+                ah_line = None if ah_closed else _safe_float(d[2])
+                ah_h = None if ah_closed else _safe_float(d[3])
+                ah_a = None if ah_closed else _safe_float(d[4])
+                eu_h = None if eu_closed else _safe_float(d[6])
+                eu_d = None if eu_closed else _safe_float(d[7])
+                eu_a = None if eu_closed else _safe_float(d[8])
+                ou_line = None if ou_closed else _safe_float(d[10])
+                ou_o = None if ou_closed else _safe_float(d[11])
+                ou_u = None if ou_closed else _safe_float(d[12])
+                open_ah_line = _safe_float(d[-2]) if len(d) >= 16 and _safe_float(d[-2]) is not None else ah_line
+                open_ou_line = _safe_float(d[-1]) if len(d) >= 16 and _safe_float(d[-1]) is not None else ou_line
+
                 res[mid] = {
                     "id": cid,
                     "name": label,
+                    "canonical_name": canonical_name,
+                    "is_running": is_running,
                     "ah_open_line": open_ah_line,
                     "ah_live_line": ah_line,
                     "ah_live_line_cn": format_handicap_cn(ah_line),
                     "ah_home": ah_h,
                     "ah_away": ah_a,
-                    "eu_live": [eu_h, eu_d, eu_a] if (eu_h and eu_d and eu_a) else None,
+                    # Prevent cross-stage leakage: only expose eu_live for pre-match consensus when not running in-play
+                    "eu_live": [eu_h, eu_d, eu_a] if (eu_h and eu_d and eu_a and not is_running) else None,
+                    "eu_inplay": [eu_h, eu_d, eu_a] if (eu_h and eu_d and eu_a and is_running) else None,
                     "ou_open_line": open_ou_line,
                     "ou_live_line": ou_line,
                     "ou_over": ou_o,
                     "ou_under": ou_u,
                 }
-        except Exception:
-            pass
-        return key, res
+        except Exception as exc:
+            logger.warning("Bookmaker XML fetch/parse error for %s (cid=%d): %s", canonical_name, cid, exc)
+        return key, canonical_name, xml_txt, fetched_at, res
 
     def _fetch_corner_odds(self) -> Dict[str, Dict[str, Any]]:
-        ts_ms = int(time.time() * 1000)
         out: Dict[str, Dict[str, Any]] = {}
         try:
-            raw = _http_get(f"https://live.titan007.com/vbsxml/sbCorner.js?r=007{ts_ms}", timeout=6.5)
-            txt = raw.decode("utf-8", errors="ignore")
+            txt = self.fetcher.get_text(
+                SB_CORNER_ENDPOINT,
+                params=self.fetcher.cache_buster(),
+                timeout=7.5,
+            )
             for m in re.finditer(r'sCornerData\[(\d+)\]="([^"]+)"', txt):
                 mid = m.group(1)
                 parts = m.group(2).split("^")
@@ -528,8 +642,8 @@ class Titan007Engine:
                     "ou_open": [_safe_float(tot_p[0]), _safe_float(tot_p[1]), _safe_float(tot_p[2])] if len(tot_p) >= 3 else None,
                     "ou_live": [_safe_float(tot_p[3]), _safe_float(tot_p[4]), _safe_float(tot_p[5])] if len(tot_p) >= 6 else None,
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Corner odds fetch warning: %s", exc)
         return out
 
     # ------------------------------------------------------------------
@@ -538,12 +652,12 @@ class Titan007Engine:
     def _scan_one_1x2_header(self, mid: str) -> Tuple[str, Dict[str, Any]]:
         info: Dict[str, Any] = {"is_hkjc": False, "hkjc": None, "jc_official": None}
         try:
-            raw = _http_get(
+            txt = self._get_text(
                 f"https://1x2d.titan007.com/{mid}.js",
-                timeout=4.5,
+                timeout=4.8,
                 extra_headers={"Range": "bytes=0-11000"},
+                max_retries=1,
             )
-            txt = raw.decode("utf-8", errors="ignore")
             for item in re.findall(r'"(\d+\|\d+\|[^"]+)"', txt):
                 f = item.split("|")
                 if len(f) < 20:
@@ -589,14 +703,15 @@ class Titan007Engine:
             return
 
         rows_to_save = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
+        workers = 1 if self.config.polite_delay_enabled else 16
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             for mid, res in pool.map(self._scan_one_1x2_header, todo):
                 self._1x2_header_cache[mid] = (now, res)
                 rows_to_save.append((mid, now, json.dumps(res, ensure_ascii=False)))
 
         if rows_to_save:
             with self._db_lock:
-                conn = sqlite3.connect(DB_PATH)
+                conn = sqlite3.connect(self.db_path, timeout=10.0)
                 try:
                     conn.executemany(
                         "INSERT OR REPLACE INTO hkjc_header_cache (match_id, fetched_ts, payload_json) VALUES (?, ?, ?)",
@@ -617,7 +732,7 @@ class Titan007Engine:
         to_insert: List[Tuple[Any, ...]] = []
 
         with self._db_lock:
-            conn = sqlite3.connect(DB_PATH)
+            conn = sqlite3.connect(self.db_path, timeout=10.0)
             try:
                 cur = conn.execute("SELECT DISTINCT match_id FROM odds_ticks")
                 seeded_ids = {r[0] for r in cur.fetchall()}
@@ -769,25 +884,96 @@ class Titan007Engine:
             tags.append("live_soon")
         return tags
 
-    def sync_all_matches(self, force_hkjc_refresh: bool = False) -> Dict[str, Any]:
-        """Full live poll across Titan007 match feed, Asian Handicap/O-U waters, 6 bookmakers & HKJC."""
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-            f_bf = pool.submit(self._fetch_bfdata)
-            f_sb = pool.submit(self._fetch_sb_odds)
-            f_cn = pool.submit(self._fetch_corner_odds)
-            f_books = [
-                pool.submit(self._fetch_single_goal_xml, k, cid, lbl)
-                for k, (cid, lbl) in BOOKMAKER_XML_MAP.items()
+    def sync_all_matches(
+        self,
+        force_hkjc_refresh: bool = False,
+        skip_hkjc_scan: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Full live poll across Titan007 match feed, Asian Handicap/O-U waters, 10 bookmakers & HKJC,
+        persisting normalized `matches` and anti-leakage `odds_snapshots` into SQLite.
+        """
+        workers = 1 if self.config.polite_delay_enabled else 10
+        active_book_items = [
+            (k, cid, lbl, canon)
+            for k, (cid, lbl, canon) in BOOKMAKER_XML_MAP.items()
+            if cid in self.config.bookmaker_ids
+        ]
+
+        if workers == 1:
+            date_label, raw_matches, norm_records = self._fetch_bfdata()
+            sb_map = self._fetch_sb_odds()
+            corner_map = self._fetch_corner_odds()
+            book_results = [
+                self._fetch_single_goal_xml(k, cid, lbl, canon)
+                for k, cid, lbl, canon in active_book_items
             ]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                f_bf = pool.submit(self._fetch_bfdata)
+                f_sb = pool.submit(self._fetch_sb_odds)
+                f_cn = pool.submit(self._fetch_corner_odds)
+                f_books = [
+                    pool.submit(self._fetch_single_goal_xml, k, cid, lbl, canon)
+                    for k, cid, lbl, canon in active_book_items
+                ]
 
-            date_label, raw_matches = f_bf.result()
-            sb_map = f_sb.result()
-            corner_map = f_cn.result()
-            book_maps = {k: res for k, res in (fb.result() for fb in f_books)}
+                date_label, raw_matches, norm_records = f_bf.result()
+                sb_map = f_sb.result()
+                corner_map = f_cn.result()
+                book_results = [fb.result() for fb in f_books]
 
-        # Scan / refresh HKJC (ID=432) coverage across matches
+        book_maps = {k: res for k, _canon, _xml, _ts, res in book_results}
+
+        # 1) Persist normalized matches to SQLite (`FT` settled matches are never overwritten)
+        match_stats = self.storage.upsert_matches(norm_records)
+        matches_by_id = {r.match_id: r for r in norm_records}
+        with self._state_lock:
+            self._match_records = matches_by_id
+
+        # 2) Scan / refresh HKJC (ID=432) coverage across matches unless skipped in quick CLI mode
         all_ids = [m["id"] for m in raw_matches]
-        self._refresh_hkjc_headers(all_ids, force_hkjc_refresh=force_hkjc_refresh)
+        if not skip_hkjc_scan:
+            self._refresh_hkjc_headers(all_ids, force_hkjc_refresh=force_hkjc_refresh)
+
+        # 3) Parse & persist multi-bookmaker + HKJC anti-leakage `odds_snapshots`
+        all_snapshots: List[OddsSnapshot] = []
+        for _k, canon_name, xml_txt, fetched_at, _res in book_results:
+            if xml_txt:
+                all_snapshots.extend(
+                    parse_goal_xml_odds(
+                        xml_payload=xml_txt,
+                        bookmaker=canon_name,
+                        matches_by_id=matches_by_id,
+                        recorded_at=fetched_at,
+                        include_inplay=self.config.include_inplay_odds,
+                    )
+                )
+
+        now_hk = self._hkt_now()
+        for mid, m_rec in matches_by_id.items():
+            hdr_info = self._1x2_header_cache.get(mid, (0, {}))[1]
+            hkjc_snap = build_hkjc_snapshot(m_rec, hdr_info.get("hkjc"), now_hk)
+            if hkjc_snap is not None:
+                all_snapshots.append(hkjc_snap)
+
+        odds_stats = self.storage.insert_odds_snapshots(
+            all_snapshots,
+            min_interval_seconds=self.config.min_snapshot_interval_seconds,
+        )
+        self.last_db_write_summary = {
+            "matches_inserted": match_stats.inserted,
+            "matches_updated": match_stats.updated,
+            "matches_skipped_settled": match_stats.skipped_settled,
+            "matches_skipped_unchanged": match_stats.skipped_unchanged,
+            "snapshots_parsed": len(all_snapshots),
+            "snapshots_inserted": odds_stats.total_inserted,
+            "snapshots_changed": odds_stats.inserted_changed,
+            "snapshots_interval": odds_stats.inserted_interval,
+            "snapshots_skipped_dup": odds_stats.skipped_duplicate,
+            "snapshots_skipped_leakage": odds_stats.skipped_leakage_guard,
+        }
+        logger.info("SQLite sync summary: %s", self.last_db_write_summary)
 
         enriched: List[Dict[str, Any]] = []
         for m in raw_matches:
@@ -822,7 +1008,7 @@ class Titan007Engine:
                     "eu": {
                         "open": fb_bk["eu_live"] if fb_bk else None,
                         "live": fb_bk["eu_live"] if fb_bk else None,
-                        "run": None,
+                        "run": fb_bk.get("eu_inplay") if fb_bk else None,
                     },
                     "ou": {
                         "open_over": fb_bk["ou_over"] if fb_bk else None,
@@ -887,7 +1073,36 @@ class Titan007Engine:
         self._broadcast_sse({"type": "sync", "updated_at": self.last_sync_iso, "flashes": flashes, "sync_count": self.sync_count})
         return payload
 
+    def backfill_archive_dates(self, archive_dates: List[str]) -> Dict[str, int]:
+        """Backfill historical finished matches (`Over_YYYYMMDD.htm`) into SQLite `matches`."""
+        total_parsed = 0
+        total_inserted = 0
+        total_skipped_settled = 0
+        for yyyymmdd in archive_dates:
+            try:
+                html_txt = self.fetcher.fetch_archive_html(yyyymmdd, kind="over")
+                records = parse_archive_html_matches(html_txt, yyyymmdd)
+                st = self.storage.upsert_matches(records)
+                total_parsed += len(records)
+                total_inserted += st.inserted
+                total_skipped_settled += st.skipped_settled
+                logger.info(
+                    "Archive %s backfilled: parsed=%d, inserted=%d, skipped_settled=%d",
+                    yyyymmdd,
+                    len(records),
+                    st.inserted,
+                    st.skipped_settled,
+                )
+            except Exception as exc:
+                logger.error("Failed archive backfill for %s: %s", yyyymmdd, exc)
+        return {
+            "parsed": total_parsed,
+            "inserted": total_inserted,
+            "skipped_settled": total_skipped_settled,
+        }
+
     def get_overview_payload(self) -> Dict[str, Any]:
+        db_summary = self.storage.get_db_summary()
         with self._state_lock:
             items = [self.matches[mid] for mid in self.match_order if mid in self.matches]
             hkjc_items = [m for m in items if m.get("is_hkjc")]
@@ -914,6 +1129,7 @@ class Titan007Engine:
                 "updated_at": self.last_sync_iso,
                 "sync_count": self.sync_count,
                 "poll_interval_sec": 8,
+                "db_stats": db_summary,
                 "counts": {
                     "total_outer": len(items),
                     "hkjc_total": len(hkjc_items),
@@ -951,8 +1167,7 @@ class Titan007Engine:
             "1129": ("jingcai", "競彩官方", 12),
         }
         try:
-            raw = _http_get(f"https://1x2d.titan007.com/{mid}.js", timeout=8.5)
-            txt = raw.decode("utf-8", errors="ignore")
+            txt = self._get_text(f"https://1x2d.titan007.com/{mid}.js", timeout=8.5)
 
             odds_id_to_key: Dict[str, str] = {}
             parsed_books: List[Tuple[int, Dict[str, Any]]] = []
@@ -1011,7 +1226,6 @@ class Titan007Engine:
                     if not bkey:
                         continue
                     ticks = []
-                    # Titan007 orders gameDetail newest -> oldest; reverse to chronological (初盤 -> 即時)
                     entries = [e for e in body.split(";") if e.strip()]
                     for idx, e in enumerate(reversed(entries)):
                         ef = e.split("|")
@@ -1031,11 +1245,10 @@ class Titan007Engine:
                     if ticks:
                         result["histories"][bkey] = ticks
 
-            # Sort: HKJC first, major outer books next, then other outer books with most ticks first
             parsed_books.sort(key=lambda pair: (pair[0], -len(result["histories"].get(pair[1]["key"], []))))
             result["bookmakers"] = [b for _, b in parsed_books]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("1x2 history fetch warning for %s: %s", mid, exc)
         return result
 
     def _fetch_panlu(self, mid: str, home_hk: str, away_hk: str) -> Dict[str, Any]:
@@ -1047,8 +1260,11 @@ class Titan007Engine:
             "away_summary": {},
         }
         try:
-            raw = _http_get(f"https://bf.titan007.com/panlu/{mid}cn.htm", timeout=7.5)
-            txt = raw.decode("gb18030", errors="ignore")
+            txt = self._get_text(
+                f"https://bf.titan007.com/panlu/{mid}cn.htm",
+                timeout=7.5,
+                force_encoding="gb18030",
+            )
 
             m_ids = re.search(r"var\s+hometeamid\s*=\s*(\d+)\s*,\s*guestteamid\s*=\s*(\d+)", txt)
             h_tid = int(m_ids.group(1)) if m_ids else -1
@@ -1057,7 +1273,6 @@ class Titan007Engine:
             rows = []
             for m in re.finditer(r"a\[\d+\]\s*=\s*\[(.*?)\];", txt):
                 body = m.group(1)
-                # Parse JS literal list safely
                 tokens = [t.strip().strip("'\"") for t in re.split(r",(?=(?:[^']*'[^']*')*[^']*$)", body)]
                 if len(tokens) < 13:
                     continue
@@ -1116,7 +1331,6 @@ class Titan007Engine:
 
                     pan_res = "—"
                     if r["line"] is not None:
-                        # Titan007 positive line = home team gives handicap
                         net = (r["hs"] - r["gs"]) - float(r["line"])
                         if not is_home:
                             net = -net
@@ -1161,7 +1375,6 @@ class Titan007Engine:
             home_raw = [r for r in rows if (r["home_tid"] == h_tid or r["away_tid"] == h_tid) and r not in h2h_raw]
             away_raw = [r for r in rows if (r["home_tid"] == g_tid or r["away_tid"] == g_tid) and r not in h2h_raw]
 
-            # Include H2H matches inside recent form if standalone recent rows < 10
             if len(home_raw) < 10:
                 home_raw = [r for r in rows if (r["home_tid"] == h_tid or r["away_tid"] == h_tid)]
             if len(away_raw) < 10:
@@ -1170,8 +1383,8 @@ class Titan007Engine:
             out["h2h"], out["h2h_summary"] = summarize_for_team(h_tid, h2h_raw)
             out["home_recent"], out["home_summary"] = summarize_for_team(h_tid, home_raw)
             out["away_recent"], out["away_summary"] = summarize_for_team(g_tid, away_raw)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Panlu fetch warning for %s: %s", mid, exc)
         return out
 
     def _fetch_detail_lineup_and_tech(self, mid: str) -> Dict[str, Any]:
@@ -1192,8 +1405,7 @@ class Titan007Engine:
         tech_data: Dict[str, Any] = {"rows": []}
 
         try:
-            raw = _http_get(f"https://live.titan007.com/detail/{mid}cn.htm", timeout=8.0)
-            txt = raw.decode("utf-8", errors="ignore")
+            txt = self._get_text(f"https://live.titan007.com/detail/{mid}cn.htm", timeout=8.0)
 
             # 1. Formations & Coaches
             m_hn = re.search(r'<div class="homeN">(.*?)</div>', txt, re.S)
@@ -1331,7 +1543,7 @@ class Titan007Engine:
     def _get_sqlite_ticks(self, mid: str) -> Dict[str, List[Dict[str, Any]]]:
         series: Dict[str, List[Dict[str, Any]]] = {"ah": [], "ou": [], "hkjc": []}
         with self._db_lock:
-            conn = sqlite3.connect(DB_PATH)
+            conn = sqlite3.connect(self.db_path, timeout=10.0)
             try:
                 cur = conn.execute(
                     """
@@ -1365,7 +1577,8 @@ class Titan007Engine:
         if cached and not force_refresh and (now - cached[0] < 45):
             det = dict(cached[1])
         else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            workers = 1 if self.config.polite_delay_enabled else 3
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 f_1x2 = pool.submit(self._fetch_1x2_full_history, mid)
                 f_pl = pool.submit(self._fetch_panlu, mid, base_match["home_hk"], base_match["away_hk"])
                 f_dt = pool.submit(self._fetch_detail_lineup_and_tech, mid)
@@ -1384,8 +1597,9 @@ class Titan007Engine:
             }
             self._detail_cache[mid] = (now, det)
 
-        # Always attach fresh real-time SQLite water ticks + recomputed 6-factor prediction!
+        # Always attach fresh real-time SQLite water ticks + structured anti-leakage odds_snapshots + 6-factor prediction
         det["recorded_ticks"] = self._get_sqlite_ticks(mid)
+        det["sqlite_snapshots"] = self.storage.get_match_snapshots(mid, limit=90)
         enriched_pred = compute_prediction(base_match, det)
         with self._state_lock:
             if mid in self.matches:
@@ -1420,8 +1634,7 @@ class Titan007Engine:
     def _fmt_xinqiu_time(ts_str: Any) -> str:
         try:
             ts = int(float(ts_str))
-            tz_hk = datetime.timezone(datetime.timedelta(hours=8))
-            dt = datetime.datetime.fromtimestamp(ts, tz=tz_hk)
+            dt = datetime.datetime.fromtimestamp(ts, tz=HK_TZ)
             return dt.strftime("%m-%d %H:%M")
         except Exception:
             return str(ts_str or "")
@@ -1437,11 +1650,10 @@ class Titan007Engine:
             "Referer": f"https://m.titan007.com/asian/{mid}.htm",
         }
         try:
-            raw = _http_get(url, timeout=6.5, extra_headers=hdrs)
-            data = json.loads(raw.decode("utf-8", errors="ignore"))
+            txt = self._get_text(url, timeout=6.5, extra_headers=hdrs)
+            data = json.loads(txt)
             raw_list = data.get("details") or []
             kind_map = {"EARLY": "早", "REAL": "即", "RUN": "滾"}
-            # Xinqiu returns newest -> oldest; compute chronological seq & step deltas
             chrono = list(reversed(raw_list))
             out = []
             for idx, item in enumerate(chrono):
@@ -1464,7 +1676,8 @@ class Titan007Engine:
                     }
                 )
             return out
-        except Exception:
+        except Exception as exc:
+            logger.debug("Xinqiu detail warning (%s/%s): %s", mid, oddsid, exc)
             return []
 
     def fetch_xinqiu_companies(self, mid: str, oddskind: int = 0, is_half: int = 0) -> Dict[str, Any]:
@@ -1479,8 +1692,8 @@ class Titan007Engine:
         }
         companies: List[Dict[str, Any]] = []
         try:
-            raw = _http_get(url, timeout=6.5, extra_headers=hdrs)
-            data = json.loads(raw.decode("utf-8", errors="ignore"))
+            txt = self._get_text(url, timeout=6.5, extra_headers=hdrs)
+            data = json.loads(txt)
             for c in data.get("companies") or []:
                 cid = _safe_int(c.get("companyId"), 0)
                 name = self.XINQIU_COMPANY_NAMES.get(cid) or c.get("nameEn") or c.get("nameCn") or f"莊家 #{cid}"
@@ -1509,11 +1722,10 @@ class Titan007Engine:
                             "lines": lines,
                         }
                     )
-            # Pin HKJC (48) first, then Crown (3), Macauslot (1), Bet365 (8), Pinnacle (47), then others
             order_rank = {48: 0, 3: 1, 1: 2, 8: 3, 47: 4, 31: 5, 12: 6, 14: 7, 17: 8, 24: 9, 35: 10, 42: 11}
             companies.sort(key=lambda x: (order_rank.get(x["company_id"], 50), x["company_id"]))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Xinqiu companies warning (%s): %s", mid, exc)
 
         all_details: Dict[str, List[Dict[str, Any]]] = {}
         default_ticks: List[Dict[str, Any]] = []
@@ -1521,7 +1733,8 @@ class Titan007Engine:
         if companies:
             default_odds_id = companies[0]["main_odds_id"]
             oids = [c["main_odds_id"] for c in companies if c.get("main_odds_id")]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            workers = 1 if self.config.polite_delay_enabled else 12
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 futs = {
                     pool.submit(self.fetch_xinqiu_detail, mid, oddskind, oid, is_half): oid
                     for oid in oids
@@ -1553,22 +1766,33 @@ class Titan007Engine:
             return None
         ts_ms = int(time.time() * 1000)
         now_hk = self._hkt_now()
+        now_iso = now_hk.isoformat(sep=" ", timespec="seconds")
         time_lbl = now_hk.strftime("%H:%M:%S")
         patches: Dict[str, Dict[str, Any]] = {}
         flashes: List[Dict[str, Any]] = []
         ticks_to_db: List[Tuple[Any, ...]] = []
+        match_records_to_upsert: List[MatchRecord] = []
+        snapshots_to_insert: List[OddsSnapshot] = []
 
         def fetch_quiet(url: str) -> str:
             try:
-                return _http_get(url, timeout=2.2).decode("utf-8", errors="ignore")
+                return self.fetcher.get_text(
+                    url,
+                    params={"r": f"007{ts_ms}"},
+                    timeout=2.4,
+                    max_retries=0,
+                )
             except Exception:
                 return ""
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            f_odds = pool.submit(fetch_quiet, f"https://live.titan007.com/vbsxml/ch_sbOdds.xml?r=007{ts_ms}")
-            f_live = pool.submit(fetch_quiet, f"https://live.titan007.com/vbsxml/change2_ut.xml?r=007{ts_ms}")
-            f_corn = pool.submit(fetch_quiet, f"https://live.titan007.com/vbsxml/ch_sbCorner.xml?r=007{ts_ms}")
+            f_odds = pool.submit(fetch_quiet, CH_SB_ODDS_ENDPOINT)
+            f_live = pool.submit(fetch_quiet, CHANGE2_UT_ENDPOINT)
+            f_corn = pool.submit(fetch_quiet, CH_SB_CORNER_ENDPOINT)
             odds_xml, live_xml, corn_xml = f_odds.result(), f_live.result(), f_corn.result()
+
+        from crawler.config import MATCH_STATE_MAP
+        from crawler.parser import normalize_line_str
 
         with self._state_lock:
             # 1) Live score / status / cards / corners delta (change2_ut.xml)
@@ -1584,6 +1808,8 @@ class Titan007Engine:
                     st_code = _safe_int(d[1], m["status"]["code"])
                     hs = _safe_int(d[2], m["home_score"] or 0)
                     as_ = _safe_int(d[3], m["away_score"] or 0)
+                    hts = d[4].strip() if len(d) > 4 else ""
+                    ats = d[5].strip() if len(d) > 5 else ""
                     hr = _safe_int(d[6], m["home_red"])
                     ar = _safe_int(d[7], m["away_red"])
                     hy = _safe_int(d[12], m["home_yellow"]) if len(d) > 12 else m["home_yellow"]
@@ -1591,7 +1817,13 @@ class Titan007Engine:
                     hc = _safe_int(d[16], m["home_corner"] or 0) if len(d) > 16 and d[16] != "" else m["home_corner"]
                     ac = _safe_int(d[17], m["away_corner"] or 0) if len(d) > 17 and d[17] != "" else m["away_corner"]
                     ts_field = d[9].strip() if len(d) > 9 else ""
-                    new_st = self._compute_status_info(st_code, ts_field, m["kickoff"])
+                    new_st = self._compute_status_info(
+                        st_code,
+                        ts_field,
+                        m["kickoff"],
+                        date_md=m.get("date_md", ""),
+                        year_str=m.get("year", ""),
+                    )
 
                     changed = (
                         hs != m["home_score"]
@@ -1605,16 +1837,33 @@ class Titan007Engine:
                     )
                     if changed:
                         m["status"] = new_st
-                        m["home_score"] = hs if st_code != 0 else None
-                        m["away_score"] = as_ if st_code != 0 else None
+                        m["home_score"] = hs if st_code not in (0, -10, -11, -14) else None
+                        m["away_score"] = as_ if st_code not in (0, -10, -11, -14) else None
+                        if hts.isdigit() and ats.isdigit():
+                            m["ht_score"] = f"{int(hts)}-{int(ats)}"
                         m["home_red"], m["away_red"] = hr, ar
                         m["home_yellow"], m["away_yellow"] = hy, ay
                         m["home_corner"], m["away_corner"] = hc, ac
                         patches[mid] = m
 
+                        norm_status = MATCH_STATE_MAP.get(st_code, f"UNKNOWN_{st_code}")
+                        ft_str = f"{hs}-{as_}" if st_code not in (0, -10, -11, -14) else "-"
+                        ht_str = m["ht_score"] if (m["ht_score"] and norm_status != "1H") else "-"
+                        rec = MatchRecord(
+                            match_id=mid,
+                            league=m["league_hk"],
+                            kickoff_time=m.get("kickoff_iso") or new_st["kickoff_iso"],
+                            home_team=m["home_hk"],
+                            away_team=m["away_hk"],
+                            status=norm_status,
+                            ht_score=ht_str,
+                            ft_score=ft_str,
+                        )
+                        self._match_records[mid] = rec
+                        match_records_to_upsert.append(rec)
+
             # 2) Live Asian Handicap / 1X2 / O-U water delta (ch_sbOdds.xml)
             if odds_xml and "<h>" in odds_xml:
-                # <a> = Asian Handicap full, <o> = 1X2 full, <d> = O/U full (first occurrence of each tag)
                 m_ah = re.search(r"<a>(.*?)</a>", odds_xml)
                 if m_ah:
                     for htxt in re.findall(r"<h>([^<]+)</h>", m_ah.group(1)):
@@ -1629,13 +1878,26 @@ class Titan007Engine:
                         ah = m["odds"]["ah"]
                         is_live_m = m["status"]["group"] == "live"
                         old_hw = ah["run_home"] if (is_live_m and ah["run_home"]) else ah["live_home"]
-                        if hw is not None and (hw != old_hw or ln != ah["live_line"]):
+                        if hw is not None and aw is not None and ln is not None and (hw != old_hw or ln != ah["live_line"]):
                             if is_live_m:
                                 ah["run_line"], ah["run_home"], ah["run_away"] = ln, hw, aw
                                 ah["run_line_cn"] = format_handicap_cn(ln)
                             else:
                                 ah["live_line"], ah["live_home"], ah["live_away"] = ln, hw, aw
                                 ah["live_line_cn"] = format_handicap_cn(ln)
+                                if m["status"]["group"] == "upcoming" and hw > 0 and aw > 0:
+                                    snapshots_to_insert.append(
+                                        OddsSnapshot(
+                                            match_id=mid,
+                                            bookmaker="Crown",
+                                            market_type="AH",
+                                            line=normalize_line_str(str(ln)),
+                                            home_or_over_odds=hw,
+                                            draw_odds=None,
+                                            away_or_under_odds=aw,
+                                            recorded_at=now_iso,
+                                        )
+                                    )
                             m["prediction"] = compute_prediction(m, self._detail_cache[mid][1] if mid in self._detail_cache else None)
                             patches[mid] = m
                             ticks_to_db.append((mid, ts_ms, time_lbl, "ah", "crown", hw, ln, aw, "滾球" if is_live_m else "即時"))
@@ -1665,12 +1927,25 @@ class Titan007Engine:
                         ou = m["odds"]["ou"]
                         is_live_m = m["status"]["group"] == "live"
                         old_ow = ou["run_over"] if (is_live_m and ou["run_over"]) else ou["live_over"]
-                        if ow is not None and (ow != old_ow or ln != ou["live_line"]):
+                        if ow is not None and uw is not None and ln is not None and (ow != old_ow or ln != ou["live_line"]):
                             if is_live_m:
                                 ou["run_line"], ou["run_over"], ou["run_under"] = ln, ow, uw
                             else:
                                 ou["live_line"], ou["live_over"], ou["live_under"] = ln, ow, uw
                                 ou["live_line_cn"] = format_ou_cn(ln)
+                                if m["status"]["group"] == "upcoming" and ow > 0 and uw > 0:
+                                    snapshots_to_insert.append(
+                                        OddsSnapshot(
+                                            match_id=mid,
+                                            bookmaker="Crown",
+                                            market_type="OU",
+                                            line=normalize_line_str(str(ln)),
+                                            home_or_over_odds=ow,
+                                            draw_odds=None,
+                                            away_or_under_odds=uw,
+                                            recorded_at=now_iso,
+                                        )
+                                    )
                             m["prediction"] = compute_prediction(m, self._detail_cache[mid][1] if mid in self._detail_cache else None)
                             patches[mid] = m
                             ticks_to_db.append((mid, ts_ms, time_lbl, "ou", "crown", ow, ln, uw, "滾球" if is_live_m else "即時"))
@@ -1692,9 +1967,17 @@ class Titan007Engine:
                 if flashes:
                     self.recent_changes = (flashes + self.recent_changes)[:35]
 
+        if match_records_to_upsert:
+            self.storage.upsert_matches(match_records_to_upsert)
+        if snapshots_to_insert:
+            self.storage.insert_odds_snapshots(
+                snapshots_to_insert,
+                min_interval_seconds=self.config.min_snapshot_interval_seconds,
+            )
+
         if ticks_to_db:
             with self._db_lock:
-                conn = sqlite3.connect(DB_PATH)
+                conn = sqlite3.connect(self.db_path, timeout=10.0)
                 try:
                     conn.executemany(
                         "INSERT INTO odds_ticks (match_id, epoch_ms, time_label, market, bookmaker, v1, line, v2, stage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1735,3 +2018,101 @@ class Titan007Engine:
                 q.put_nowait(msg)
             except Exception:
                 pass
+
+
+# ------------------------------------------------------------------
+# 8. STANDALONE CLI ENTRYPOINT (POLITE JITTER + ANTI-LEAKAGE SQLITE)
+# ------------------------------------------------------------------
+def _inspect_sqlite_db(db_path: Path, limit: int = 5) -> None:
+    if not db_path.exists():
+        print(f"Database not found: {db_path}")
+        return
+    storage = SQLiteStorage(db_path)
+    summary = storage.get_db_summary()
+    print(f"\n=== Yuce SQLite Database Summary ({db_path}) ===")
+    print(f"Total matches: {summary['total_matches']} | By status: {summary['matches_by_status']}")
+    print(f"Total odds_snapshots: {summary['total_odds_snapshots']} | By bookmaker: {summary['snapshots_by_bookmaker']}")
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        print(f"\n=== Sample Matches (Top {limit}) ===")
+        for r in conn.execute(
+            """
+            SELECT match_id, league, kickoff_time, home_team, away_team, status, ht_score, ft_score
+            FROM matches
+            ORDER BY CASE WHEN status = 'FT' THEN 0 ELSE 1 END, kickoff_time ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ):
+            print(" ", dict(r))
+
+        print(f"\n=== Sample Anti-Leakage Odds Snapshots (Top {limit}) ===")
+        for r in conn.execute(
+            """
+            SELECT match_id, bookmaker, market_type, line,
+                   home_or_over_odds, draw_odds, away_or_under_odds, recorded_at
+            FROM odds_snapshots
+            ORDER BY recorded_at DESC, match_id ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ):
+            print(" ", dict(r))
+    finally:
+        conn.close()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="球探預測 Pro — 獨立爬蟲與 SQLite 防數據洩漏入庫工具"
+    )
+    parser.add_argument("--db", type=Path, default=Path(DB_PATH), help="SQLite 路徑 (預設: data/yuce_odds.db)")
+    parser.add_argument("--log", type=Path, default=Path(LOG_PATH), help="日誌路徑 (預設: logs/scraper.log)")
+    parser.add_argument(
+        "--bookmakers",
+        type=str,
+        default="3,8,1,31",
+        help=f"莊家 ID 列表，逗號分隔 (支援: {', '.join(f'{k}={v}' for k, v in sorted(BOOKMAKERS.items()))})",
+    )
+    parser.add_argument("--min-delay", type=float, default=1.5, help="最小隨機延遲秒數 (預設: 1.5)")
+    parser.add_argument("--max-delay", type=float, default=4.0, help="最大隨機延遲秒數 (預設: 4.0)")
+    parser.add_argument("--min-interval", type=int, default=1800, help="賠率未變動時最小新增快照間隔秒數 (預設: 1800)")
+    parser.add_argument("--include-inplay", action="store_true", help="額外寫入滾球快照至 *_INPLAY 市場類型")
+    parser.add_argument("--with-hkjc-scan", action="store_true", help="同時逐場掃描香港馬會 (ID=432) 1X2 賠率")
+    parser.add_argument("--archive-date", action="append", dest="archive_dates", help="補抓指定 YYYYMMDD 完場歷史賽果")
+    parser.add_argument("--loop-seconds", type=int, default=0, help="若 > 0，每隔 N 秒持續執行輪詢")
+    parser.add_argument("--inspect-only", action="store_true", help="僅檢視現有 SQLite 統計與樣本數據")
+    args = parser.parse_args(argv)
+
+    if args.inspect_only:
+        _inspect_sqlite_db(args.db)
+        return 0
+
+    bm_ids = tuple(int(x.strip()) for x in args.bookmakers.split(",") if x.strip())
+    cfg = ScraperConfig(
+        db_path=args.db,
+        log_path=args.log,
+        bookmaker_ids=bm_ids,
+        polite_delay_enabled=True,
+        min_delay_seconds=args.min_delay,
+        max_delay_seconds=args.max_delay,
+        min_snapshot_interval_seconds=args.min_interval,
+        include_inplay_odds=args.include_inplay,
+    )
+    eng = Titan007Engine(config=cfg, polite_delay=True)
+    while True:
+        eng.sync_all_matches(skip_hkjc_scan=not args.with_hkjc_scan)
+        if args.archive_dates:
+            eng.backfill_archive_dates(args.archive_dates)
+        logger.info("CLI scrape pass completed: %s", eng.last_db_write_summary)
+        if args.loop_seconds <= 0:
+            break
+        logger.info("Sleeping %ds before next cycle...", args.loop_seconds)
+        time.sleep(args.loop_seconds)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

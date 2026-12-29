@@ -160,6 +160,23 @@ class YuceRequestHandler(BaseHTTPRequestHandler):
             self._send_json(engine.get_overview_payload())
             return
 
+        if path == "/api/db-stats":
+            self._send_json(
+                {
+                    "db_path": engine.db_path,
+                    "summary": engine.storage.get_db_summary(),
+                    "last_sync_write": engine.last_db_write_summary,
+                }
+            )
+            return
+
+        if path.startswith("/api/snapshots/"):
+            mid = path.split("/api/snapshots/", 1)[1].strip("/")
+            limit = int(qs.get("limit", ["120"])[0])
+            snaps = engine.storage.get_match_snapshots(mid, limit=max(1, min(500, limit)))
+            self._send_json({"match_id": mid, "count": len(snaps), "snapshots": snaps})
+            return
+
         if path.startswith("/api/xinqiu-detail/"):
             mid = path.split("/api/xinqiu-detail/", 1)[1].strip("/")
             oddskind = int(qs.get("oddskind", ["0"])[0])
