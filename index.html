@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-HK" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>球探預測 Pro — 實時外圍水位、香港馬會專區與量化足球分析</title>
+  <meta name="description" content="實時爬取球探體育（Titan007）全球外圍賽事、初盤至即時水位連續變化、對賽戰績盤路、首發陣容傷停與香港賽馬會（足智彩）細分賽事量化預測系統。" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%230ea5e9'/%3E%3Cpath d='M16 7l6 4.5-2.3 7H12.3L10 11.5z' fill='%23fff'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="ambient-backdrop" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- Top iOS 2026 Spatial Liquid Glass Navigation -->
+    <header class="top-nav liquid-glass" id="top-navigation">
+      <div class="brand-cluster">
+        <div class="brand-glyph" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"></circle>
+            <polygon points="12 7 16.5 10.3 14.8 15.6 9.2 15.6 7.5 10.3 12 7"></polygon>
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">球探預測 Pro</h1>
+          <div class="sync-meta tabular">
+            <span class="live-dot" id="sync-live-dot"></span>
+            <span id="sync-status-label">球探實時爬蟲連線中…</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Primary Workspace Segmented Capsule -->
+      <nav class="segmented-capsule" aria-label="賽事分類模式">
+        <button type="button" id="mode-outer" class="seg-btn is-active" data-mode="outer">
+          <span>外圍全盤</span>
+          <span class="seg-count tabular" id="cnt-mode-outer">0</span>
+        </button>
+        <button type="button" id="mode-hkjc" class="seg-btn is-hkjc" data-mode="hkjc">
+          <span>香港馬會專區</span>
+          <span class="seg-count tabular" id="cnt-mode-hkjc">0</span>
+        </button>
+        <button type="button" id="mode-elite" class="seg-btn" data-mode="elite">
+          <span>AI 重心榜</span>
+          <span class="seg-count tabular" id="cnt-mode-elite">0</span>
+        </button>
+      </nav>
+
+      <!-- Search & Live Sync Actions -->
+      <div class="nav-actions">
+        <div class="search-capsule">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input
+            type="search"
+            id="match-search-input"
+            class="search-input"
+            placeholder="搜尋球隊、聯賽、FB編號…"
+            aria-label="搜尋賽事"
+          />
+        </div>
+        <div class="auto-stream-capsule tabular" id="auto-stream-indicator" aria-live="polite">
+          <span class="live-dot" id="auto-pulse-dot"></span>
+          <span id="auto-countdown-label">自動抓取中 · 8s</span>
+        </div>
+        <button type="button" id="btn-theme-toggle" class="icon-pill-btn" title="切換日夜毛玻璃模式" aria-label="切換日夜主題">
+          <span id="theme-icon-label">淺色</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Dynamic Sub-Filter Ribbon (HKJC Sub-Classifications OR Outer Status & League Strip) -->
+    <section class="subfilter-bar liquid-glass" id="subfilter-bar" aria-label="細分篩選">
+      <div class="chip-scroll" id="subfilter-chips"></div>
+    </section>
+
+    <!-- Live Water-Level Movement Ticker (初盤 → 即時水位異動快訊) -->
+    <section class="flash-ticker liquid-glass" id="water-flash-ticker" aria-label="即時水位異動快訊">
+      <span class="ticker-tag">即時變水</span>
+      <div class="ticker-items tabular" id="ticker-items-container">
+        <span class="ticker-item">正在監測球探體育初盤至即時水位連續變化（每 15 秒自動抓取）…</span>
+      </div>
+    </section>
+
+    <!-- Spatial Master-Detail Workspace -->
+    <main class="workspace-grid" id="main-workspace">
+      <!-- Left Column: Live Match & Water-Level Stream -->
+      <section class="stream-panel liquid-glass" aria-label="每日賽事與即時水位列表">
+        <div class="stream-header tabular">
+          <span id="stream-summary-title">今日外圍賽事</span>
+          <span id="stream-date-badge">—</span>
+        </div>
+        <div class="match-list" id="match-list-container"></div>
+      </section>
+
+      <!-- Right Column: Deep Match Quantitative Inspector -->
+      <aside class="inspector-panel liquid-glass" id="match-inspector-panel" aria-label="賽事深度分析與水位走勢">
+        <div class="mobile-back-bar">
+          <button type="button" id="btn-mobile-back" class="icon-pill-btn">← 返回賽事列表</button>
+          <span class="auto-stream-capsule tabular" style="height:28px;font-size:11px"><span class="live-dot"></span>自動抓取水位中</span>
+        </div>
+        <div id="inspector-hero-container"></div>
+
+        <div class="inspector-tabs" role="tablist" aria-label="深度分析分頁">
+          <button type="button" class="insp-tab is-active" data-tab="predict" id="tab-btn-predict">AI 量化預測</button>
+          <button type="button" class="insp-tab" data-tab="odds" id="tab-btn-odds">初→即水位走勢</button>
+          <button type="button" class="insp-tab" data-tab="panlu" id="tab-btn-panlu">戰績盤路</button>
+          <button type="button" class="insp-tab" data-tab="lineup" id="tab-btn-lineup">陣容傷停</button>
+          <button type="button" class="insp-tab" data-tab="tech" id="tab-btn-tech">技統角球</button>
+        </div>
+
+        <div id="inspector-body-container" class="section-stack"></div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Player Detail Sheet Popover -->
+  <div class="player-modal-backdrop" id="player-popover-backdrop" hidden>
+    <div class="player-card-sheet liquid-glass" id="player-popover-card"></div>
+  </div>
+
+  <script src="live_snapshot.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
