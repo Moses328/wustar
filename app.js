@@ -7,6 +7,29 @@
 (function () {
   "use strict";
 
+  const APP_VERSION = "2.1.0";
+  const APP_BUILD = "20261229.2";
+
+  function getApiBase() {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const qApi = sp.get("api");
+      if (qApi) {
+        const clean = qApi.replace(/\/+$/, "");
+        localStorage.setItem("yuce_api_base", clean);
+        return clean;
+      }
+      return (localStorage.getItem("yuce_api_base") || "").replace(/\/+$/, "");
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  function apiUrl(path) {
+    const base = getApiBase();
+    return base ? `${base}${path}` : path;
+  }
+
   const state = {
     liveApiAvailable: false,
     overview: null,
@@ -97,7 +120,7 @@
     } else if (state.liveApiAvailable) {
       lbl.textContent = sseConnected ? "新球實時 1s 同步" : "自動抓取水位中";
     } else {
-      lbl.textContent = "新球實盤快照模式";
+      lbl.textContent = "實盤快照模式";
     }
   }
 
@@ -107,7 +130,7 @@
     updateAutoCapsule(true);
 
     try {
-      const res = await fetch("/api/matches", { method: "GET", cache: "no-store" });
+      const res = await fetch(apiUrl("/api/matches"), { method: "GET", cache: "no-store" });
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
       state.liveApiAvailable = true;
@@ -196,7 +219,7 @@
     state.xinqiuLoading = true;
     renderInspector();
     try {
-      const res = await fetch(`/api/xinqiu/${encodeURIComponent(matchId)}?oddskind=${oddskind}&isHalf=${isHalf}`, {
+      const res = await fetch(apiUrl(`/api/xinqiu/${encodeURIComponent(matchId)}?oddskind=${oddskind}&isHalf=${isHalf}`), {
         cache: "no-store",
       });
       if (res.ok) {
@@ -236,7 +259,7 @@
     renderInspector();
     try {
       const res = await fetch(
-        `/api/xinqiu-detail/${encodeURIComponent(matchId)}?oddskind=${oddskind}&oddsid=${encodeURIComponent(oddsId)}&isHalf=${isHalf}`,
+        apiUrl(`/api/xinqiu-detail/${encodeURIComponent(matchId)}?oddskind=${oddskind}&oddsid=${encodeURIComponent(oddsId)}&isHalf=${isHalf}`),
         { cache: "no-store" }
       );
       if (res.ok) {
@@ -265,7 +288,7 @@
     state.loadingDetailId = matchId;
     renderInspector();
     try {
-      const res = await fetch(`/api/match/${encodeURIComponent(matchId)}?refresh=${forceRefresh ? "1" : "0"}`, {
+      const res = await fetch(apiUrl(`/api/match/${encodeURIComponent(matchId)}?refresh=${forceRefresh ? "1" : "0"}`), {
         cache: "no-store",
       });
       if (res.ok) {
@@ -335,7 +358,7 @@
 
   function connectLiveStream() {
     try {
-      const es = new EventSource("/api/stream");
+      const es = new EventSource(apiUrl("/api/stream"));
       es.onopen = () => {
         sseConnected = true;
         updateAutoCapsule(false);
@@ -700,37 +723,38 @@
             <div class="row-waters tabular">
               <div class="water-cell">
                 <div class="water-lbl">
-                  <span>亞盤初→即</span>
-                  <span>${ah.open_home != null ? `初 ${fmtOdds(ah.open_home)}` : ""}</span>
+                  <span>亞盤</span>
+                  <span>${ah.open_home != null ? `初${fmtOdds(ah.open_home)}` : ""}</span>
                 </div>
+                <div class="water-line">${esc(curAhLineCn || "未開盤")}</div>
                 <div class="water-val">
-                  ${esc(curAhLineCn || "未開盤")}
-                  ${curAhH != null ? ` · ${fmtOdds(curAhH)}${deltaArrowHtml(ah.open_home, curAhH)} / ${fmtOdds(curAhA)}` : ""}
+                  ${curAhH != null ? `${fmtOdds(curAhH)}${deltaArrowHtml(ah.open_home, curAhH)} / ${fmtOdds(curAhA)}` : "—"}
                 </div>
               </div>
 
               <div class="water-cell">
                 <div class="water-lbl">
-                  <span>大小初→即</span>
-                  <span>${ou.open_over != null ? `初 ${fmtOdds(ou.open_over)}` : ""}</span>
+                  <span>大小</span>
+                  <span>${ou.open_over != null ? `初${fmtOdds(ou.open_over)}` : ""}</span>
                 </div>
+                <div class="water-line">${esc(curOuLineCn)}</div>
                 <div class="water-val">
-                  ${esc(curOuLineCn)}
-                  ${curOuO != null ? ` · 大 ${fmtOdds(curOuO)}${deltaArrowHtml(ou.open_over, curOuO)}` : ""}
+                  ${curOuO != null ? `大 ${fmtOdds(curOuO)}${deltaArrowHtml(ou.open_over, curOuO)}` : "—"}
                 </div>
               </div>
 
               <div class="water-cell">
                 <div class="water-lbl">
-                  <span>${hkjcLive ? "馬會主客和" : "外圍歐賠"}</span>
+                  <span>${hkjcLive ? "馬會1X2" : "外圍歐賠"}</span>
                   <span>${m.hkjc?.return_rate ? `返${m.hkjc.return_rate}%` : "1X2"}</span>
                 </div>
-                <div class="water-val">
+                <div class="water-line">${hkjcLive ? "主 / 和 / 客" : "歐賠主/和/客"}</div>
+                <div class="water-val is-eu">
                   ${
                     hkjcLive
-                      ? `${fmtOdds(hkjcLive[0])} / ${fmtOdds(hkjcLive[1])} / ${fmtOdds(hkjcLive[2])}`
+                      ? `${fmtOdds(hkjcLive[0])}/${fmtOdds(hkjcLive[1])}/${fmtOdds(hkjcLive[2])}`
                       : euFallback
-                      ? `${fmtOdds(euFallback[0])} / ${fmtOdds(euFallback[1])} / ${fmtOdds(euFallback[2])}`
+                      ? `${fmtOdds(euFallback[0])}/${fmtOdds(euFallback[1])}/${fmtOdds(euFallback[2])}`
                       : "待開盤"
                   }
                 </div>
@@ -738,8 +762,8 @@
             </div>
 
             <div class="row-verdict tabular">
-              <span>AI 推介：<span class="verdict-pick">${esc(pred.ah_pick || "—")}</span> · ${esc(pred.ou_pick || "—")}</span>
-              <span>xG ${pred.xg_home ?? "—"} : ${pred.xg_away ?? "—"}</span>
+              <span class="verdict-main">AI 推介：<span class="verdict-pick">${esc(pred.ah_pick || "—")}</span> · ${esc(pred.ou_pick || "—")}</span>
+              <span class="verdict-xg">xG ${pred.xg_home ?? "—"} : ${pred.xg_away ?? "—"}</span>
             </div>
           </article>`;
       })
@@ -1036,6 +1060,22 @@
     return `<span class="tick-delta ${cls}">${sign}${diff.toFixed(2)}${arrow}</span>`;
   }
 
+  function formatXqTimeHtml(rawTime) {
+    const s = String(rawTime || "").trim();
+    const parts = s.split(/\s+/);
+    if (parts.length >= 2) {
+      return `<span class="xq-time"><small>${esc(parts[0])}</small><span>${esc(parts[1])}</span></span>`;
+    }
+    return `<span class="xq-time"><span>${esc(s)}</span></span>`;
+  }
+
+  function shortCompanyName(name) {
+    const s = String(name || "").trim();
+    if (s.includes("香港馬會")) return "香港馬會";
+    const first = s.split(/\s+/)[0];
+    return first || s;
+  }
+
   function renderTabOdds(m, det) {
     const xqMeta = getXinqiuMarketMeta();
     const series = getActiveChartSeries(m, det);
@@ -1045,7 +1085,7 @@
         <div class="chip-scroll" style="flex:1">
           <button type="button" class="filter-chip ${state.oddsChartMarket === "xq0" ? "is-active" : ""}" data-chart-mkt="xq0">讓球</button>
           <button type="button" class="filter-chip ${state.oddsChartMarket === "xq1" ? "is-active" : ""}" data-chart-mkt="xq1">總進球</button>
-          <button type="button" class="filter-chip ${state.oddsChartMarket === "eu" ? "is-active" : ""}" data-chart-mkt="eu">勝平負 (馬會+全外圍)</button>
+          <button type="button" class="filter-chip ${state.oddsChartMarket === "eu" ? "is-active" : ""}" data-chart-mkt="eu">勝平負</button>
           <button type="button" class="filter-chip ${state.oddsChartMarket === "xq2" ? "is-active" : ""}" data-chart-mkt="xq2">角球讓球</button>
           <button type="button" class="filter-chip ${state.oddsChartMarket === "xq3" ? "is-active" : ""}" data-chart-mkt="xq3">角球大小</button>
         </div>
@@ -1053,14 +1093,14 @@
           xqMeta
             ? `
           <div class="segmented-capsule" style="flex-shrink:0">
-            <button type="button" class="seg-btn ${state.xinqiuIsHalf === 0 ? "is-active" : ""}" data-xq-half="0" style="padding:4px 10px;font-size:11.5px">全場</button>
-            <button type="button" class="seg-btn ${state.xinqiuIsHalf === 1 ? "is-active" : ""}" data-xq-half="1" style="padding:4px 10px;font-size:11.5px">半場</button>
+            <button type="button" class="seg-btn ${state.xinqiuIsHalf === 0 ? "is-active" : ""}" data-xq-half="0" style="padding:4px 11px;font-size:11.5px">全場</button>
+            <button type="button" class="seg-btn ${state.xinqiuIsHalf === 1 ? "is-active" : ""}" data-xq-half="1" style="padding:4px 11px;font-size:11.5px">半場</button>
           </div>`
             : ""
         }
       </div>`;
 
-    // --- MODE A: XINQIU SPORTS SPLIT-PANE 公司 | 詳細變化 (photo-1.png!) ---
+    // --- MODE A: XINQIU SPORTS SPLIT-PANE 公司 | 詳細變化 ---
     if (xqMeta) {
       const cKey = `${m.id}_${xqMeta.kind}_${state.xinqiuIsHalf}`;
       const payload = state.xinqiuCache[cKey];
@@ -1077,22 +1117,22 @@
             .map((c) => {
               const isAct = activeComp && c.company_id === activeComp.company_id;
               return `
-                <button type="button" class="xq-comp-btn ${c.is_hkjc ? "is-hkjc" : ""} ${isAct ? "is-active" : ""}" data-xq-oid="${esc(c.main_odds_id)}">
-                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.name)}</span>
-                  ${isAct ? `<span>▸</span>` : ""}
+                <button type="button" class="xq-comp-btn ${c.is_hkjc ? "is-hkjc" : ""} ${isAct ? "is-active" : ""}" data-xq-oid="${esc(c.main_odds_id)}" title="${esc(c.name)}">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(shortCompanyName(c.name))}</span>
+                  ${isAct ? `<span style="flex-shrink:0">▸</span>` : ""}
                 </button>`;
             })
             .join("")
-        : `<div style="padding:14px 10px;font-size:11.5px;color:var(--text-tertiary)">${state.xinqiuLoading ? "正在從新球體育抓取…" : "暫無公司開盤"}</div>`;
+        : `<div style="padding:14px 8px;font-size:11px;color:var(--text-tertiary)">${state.xinqiuLoading ? "抓取中…" : "暫無開盤"}</div>`;
 
       const linePillsHtml =
         activeComp && activeComp.lines.length > 1
           ? `
-            <div class="chip-scroll" style="padding:6px 10px;border-bottom:1px solid var(--divider)">
+            <div class="chip-scroll" style="padding:6px 8px;border-bottom:1px solid var(--divider)">
               ${activeComp.lines
                 .map(
                   (ln, idx) => `
-                  <button type="button" class="filter-chip tabular ${ln.odds_id === activeOid ? "is-active" : ""}" data-xq-oid="${esc(ln.odds_id)}" style="padding:3px 9px;font-size:11px">
+                  <button type="button" class="filter-chip tabular ${ln.odds_id === activeOid ? "is-active" : ""}" data-xq-oid="${esc(ln.odds_id)}" style="padding:3px 8px;font-size:11px">
                     ${idx === 0 ? "主盤" : `副盤${idx}`} (${ln.live_line ?? "—"})
                   </button>`
                 )
@@ -1112,7 +1152,7 @@
               const stCls = r.stage === "滾" ? "is-run" : (r.stage === "早" ? "is-early" : "");
               return `
                 <div class="xq-tick-row tabular">
-                  <span style="color:var(--text-tertiary)">${esc(r.time)}</span>
+                  ${formatXqTimeHtml(r.time)}
                   <span class="xq-stage ${stCls}">${esc(r.stage)}</span>
                   <span class="${hCls}" style="font-weight:700;text-align:right">${fmtOdds(r.home)}</span>
                   <span style="text-align:center;font-weight:700">${esc(r.line != null ? r.line : "—")}</span>
@@ -1120,7 +1160,7 @@
                 </div>`;
             })
             .join("")
-        : `<div style="padding:26px 14px;text-align:center;font-size:12px;color:var(--text-tertiary)">${state.xinqiuLoading ? "正在從新球體育即時讀取詳細變化…" : "點擊左側莊家載入完整變水紀錄"}</div>`;
+        : `<div style="padding:26px 12px;text-align:center;font-size:12px;color:var(--text-tertiary)">${state.xinqiuLoading ? "正在從新球體育即時讀取詳細變化…" : "點擊左側莊家載入完整變水紀錄"}</div>`;
 
       return `
         <div class="surface-tile" style="display:flex;flex-direction:column;gap:10px">
@@ -1143,12 +1183,12 @@
           </div>
           <div class="xq-detail-pane">
             <div class="xq-detail-hdr tabular">
-              <span>${activeComp ? esc(activeComp.name) : "詳細變化"} · 詳細變化</span>
-              <span style="color:var(--accent-cyan)">共 ${descTicks.length} 次</span>
+              <span class="xq-detail-title">${activeComp ? esc(activeComp.name) : "詳細變化"} · 詳細變化</span>
+              <span style="color:var(--accent-cyan);flex-shrink:0">共 ${descTicks.length} 次</span>
             </div>
             ${linePillsHtml}
-            <div class="xq-tick-row" style="font-size:10.5px;color:var(--text-tertiary);background:hsla(0,0%,100%,0.02)">
-              <span>變水時間</span>
+            <div class="xq-tick-row" style="font-size:10px;color:var(--text-tertiary);background:hsla(0,0%,100%,0.02)">
+              <span>時間</span>
               <span style="text-align:center">盤</span>
               <span style="text-align:right">${xqMeta.kind === 1 || xqMeta.kind === 3 ? "大水" : "主水"}</span>
               <span style="text-align:center">盤口</span>
@@ -2133,7 +2173,230 @@
     }
   }
 
+  // -------------------------------------------------------------------------
+  // VERSION NUMBER & AUTOMATIC VERSION UPDATE SYSTEM
+  // -------------------------------------------------------------------------
+  function initVersionAutoUpdater() {
+    const verPill = document.getElementById("btn-version-pill");
+    const banner = document.getElementById("update-banner");
+    const bannerMsg = document.getElementById("update-banner-msg");
+    const btnApplyNow = document.getElementById("btn-apply-update-now");
+    const btnDismiss = document.getElementById("btn-dismiss-update");
+    const modalBackdrop = document.getElementById("version-modal-backdrop");
+    const btnCloseModal = document.getElementById("btn-close-version-sheet");
+    const modalSub = document.getElementById("version-modal-sub");
+    const curLbl = document.getElementById("ver-current-label");
+    const remoteStatus = document.getElementById("ver-remote-status");
+    const notesList = document.getElementById("ver-notes-list");
+    const chkAuto = document.getElementById("chk-auto-update");
+    const btnCheckNow = document.getElementById("btn-check-update-now");
+    const btnForceReload = document.getElementById("btn-force-reload-now");
+    const apiInput = document.getElementById("api-base-input");
+    const btnSaveApi = document.getElementById("btn-save-api-base");
+
+    let pendingRemote = null;
+    let countdownTimer = null;
+    let latestInfo = {
+      version: APP_VERSION,
+      build: APP_BUILD,
+      notes: [
+        "修復手機版新球體育「公司 | 詳細變化」雙欄重疊與截斷問題",
+        "修復手機版上方模式膠囊、淺色按鈕換行及賽事卡水位截斷",
+        "新增版本號顯示與自動檢測新版本並自動無快取更新",
+      ],
+    };
+
+    if (verPill) verPill.textContent = `v${APP_VERSION}`;
+    if (curLbl) curLbl.textContent = `v${APP_VERSION} (${APP_BUILD})`;
+    if (modalSub) modalSub.textContent = `當前版本 v${APP_VERSION} · Build ${APP_BUILD}`;
+
+    function isAutoUpdateEnabled() {
+      try {
+        return localStorage.getItem("yuce_auto_update") !== "0";
+      } catch (_e) {
+        return true;
+      }
+    }
+
+    if (chkAuto) {
+      chkAuto.checked = isAutoUpdateEnabled();
+      chkAuto.addEventListener("change", () => {
+        try {
+          localStorage.setItem("yuce_auto_update", chkAuto.checked ? "1" : "0");
+        } catch (_e) {}
+      });
+    }
+
+    if (apiInput) {
+      apiInput.value = getApiBase();
+    }
+    if (btnSaveApi && apiInput) {
+      btnSaveApi.addEventListener("click", () => {
+        const val = apiInput.value.trim().replace(/\/+$/, "");
+        try {
+          if (val) localStorage.setItem("yuce_api_base", val);
+          else localStorage.removeItem("yuce_api_base");
+        } catch (_e) {}
+        applyHardReload(APP_VERSION, String(Date.now()));
+      });
+    }
+
+    function renderNotes(notes) {
+      if (!notesList) return;
+      const arr = Array.isArray(notes) && notes.length ? notes : latestInfo.notes;
+      notesList.innerHTML = arr
+        .map((n) => `<li class="signal-item"><span class="signal-bullet"></span><span>${esc(n)}</span></li>`)
+        .join("");
+    }
+    renderNotes(latestInfo.notes);
+
+    async function applyHardReload(targetVer, targetBuild) {
+      if (countdownTimer) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+      }
+      try {
+        if ("caches" in window) {
+          const keys = await caches.keys();
+          await Promise.all(keys.map((k) => caches.delete(k)));
+        }
+      } catch (_e) {}
+      const url = new URL(window.location.href);
+      url.searchParams.set("v", targetVer || APP_VERSION);
+      url.searchParams.set("b", targetBuild || String(Date.now()));
+      window.location.replace(url.toString());
+    }
+
+    function showUpdateAvailable(remote) {
+      pendingRemote = remote;
+      if (verPill) {
+        verPill.classList.add("has-update");
+        verPill.textContent = `v${APP_VERSION} → v${remote.version}`;
+      }
+      if (remoteStatus) {
+        remoteStatus.style.color = "var(--water-drop)";
+        remoteStatus.textContent = `發現新版本 v${remote.version} (${remote.build || ""})`;
+      }
+      renderNotes(remote.notes);
+
+      if (banner && bannerMsg) {
+        banner.hidden = false;
+        if (isAutoUpdateEnabled()) {
+          let sec = 3;
+          bannerMsg.textContent = `發現新版本 v${remote.version} · ${sec} 秒後自動更新…`;
+          if (countdownTimer) clearInterval(countdownTimer);
+          countdownTimer = setInterval(() => {
+            sec -= 1;
+            if (sec <= 0) {
+              clearInterval(countdownTimer);
+              countdownTimer = null;
+              applyHardReload(remote.version, remote.build);
+            } else {
+              bannerMsg.textContent = `發現新版本 v${remote.version} · ${sec} 秒後自動更新…`;
+            }
+          }, 1000);
+        } else {
+          bannerMsg.textContent = `發現新版本 v${remote.version}，點擊立即套用`;
+        }
+      }
+    }
+
+    async function checkForUpdate(manual = false) {
+      if (remoteStatus && manual) {
+        remoteStatus.style.color = "var(--accent-cyan)";
+        remoteStatus.textContent = "正在檢查最新版本…";
+      }
+      const candidates = [];
+      if (state.liveApiAvailable) candidates.push(apiUrl(`/api/version?t=${Date.now()}`));
+      candidates.push(`./version.json?t=${Date.now()}`);
+
+      let remote = null;
+      for (const u of candidates) {
+        try {
+          const res = await fetch(u, { cache: "no-store" });
+          if (res.ok) {
+            const json = await res.json();
+            if (json && json.version) {
+              remote = json;
+              break;
+            }
+          }
+        } catch (_e) {}
+      }
+
+      if (!remote) {
+        if (remoteStatus) {
+          remoteStatus.style.color = "var(--text-tertiary)";
+          remoteStatus.textContent = `v${APP_VERSION}（離線/快照模式）`;
+        }
+        return;
+      }
+
+      latestInfo = remote;
+      renderNotes(remote.notes);
+      const isNewer =
+        String(remote.version) !== String(APP_VERSION) ||
+        (remote.build && String(remote.build) !== String(APP_BUILD));
+
+      if (isNewer) {
+        showUpdateAvailable(remote);
+      } else {
+        if (remoteStatus) {
+          remoteStatus.style.color = "var(--accent-hkjc)";
+          remoteStatus.textContent = `已是最新版本 v${remote.version}`;
+        }
+      }
+    }
+
+    if (verPill && modalBackdrop) {
+      verPill.addEventListener("click", () => {
+        modalBackdrop.hidden = false;
+        checkForUpdate(true);
+      });
+    }
+    if (btnCloseModal && modalBackdrop) {
+      btnCloseModal.addEventListener("click", () => {
+        modalBackdrop.hidden = true;
+      });
+    }
+    if (modalBackdrop) {
+      modalBackdrop.addEventListener("click", (ev) => {
+        if (ev.target === modalBackdrop) modalBackdrop.hidden = true;
+      });
+    }
+    if (btnCheckNow) {
+      btnCheckNow.addEventListener("click", () => checkForUpdate(true));
+    }
+    if (btnForceReload) {
+      btnForceReload.addEventListener("click", () =>
+        applyHardReload(pendingRemote?.version || APP_VERSION, String(Date.now()))
+      );
+    }
+    if (btnApplyNow) {
+      btnApplyNow.addEventListener("click", () =>
+        applyHardReload(pendingRemote?.version || APP_VERSION, pendingRemote?.build || String(Date.now()))
+      );
+    }
+    if (btnDismiss && banner) {
+      btnDismiss.addEventListener("click", () => {
+        if (countdownTimer) {
+          clearInterval(countdownTimer);
+          countdownTimer = null;
+        }
+        banner.hidden = true;
+      });
+    }
+
+    // Check shortly after boot, every 60s, and whenever user returns to tab
+    setTimeout(() => checkForUpdate(false), 1800);
+    setInterval(() => checkForUpdate(false), 60000);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") checkForUpdate(false);
+    });
+  }
+
   bindGlobalEvents();
+  initVersionAutoUpdater();
   loadOverview();
   connectLiveStream();
 })();

@@ -145,6 +145,15 @@ class YuceRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
+        if path == "/api/version":
+            vpath = os.path.join(ROOT_DIR, "version.json")
+            if os.path.isfile(vpath):
+                with open(vpath, "r", encoding="utf-8") as vf:
+                    self._send_json(json.load(vf))
+            else:
+                self._send_json({"version": "2.1.0", "build": "20261229.2", "notes": []})
+            return
+
         if path == "/api/matches":
             if not engine.matches:
                 engine.sync_all_matches()
