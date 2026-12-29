@@ -17,14 +17,22 @@
     mode: "outer",           // 'outer' | 'hkjc' | 'elite'
     outerStatus: "all",      // 'all' | 'live' | 'upcoming' | 'finished'
     outerLeague: "all",
+    leagueSearchQuery: "",
+    leagueHkjcOnly: false,
     hkjcSub: "all",          // 'all' | 'focus' | 'elite' | 'sharp' | 'goals' | 'live_soon'
     eliteSub: "all",         // 'all' | 'hkjc_only' | 'ah_top' | 'ou_top'
     searchQuery: "",
 
     selectedMatchId: null,
     inspectorTab: "predict", // 'predict' | 'odds' | 'panlu' | 'lineup' | 'tech'
-    oddsChartMarket: "eu",   // 'eu' | 'ah' | 'ou'
+    oddsChartMarket: "xq0",  // 'xq0'(讓球) | 'xq1'(總進球) | 'eu'(勝平負) | 'xq2'(角球讓) | 'xq3'(角球大)
+    xinqiuIsHalf: 0,         // 0=全場 | 1=半場
+    xinqiuCache: {},         // `${mid}_${kind}_${half}` -> companies payload
+    xinqiuDetailCache: {},   // `${mid}_${kind}_${half}_${oddsId}` -> ticks[]
+    xinqiuSelectedOddsId: "",
+    xinqiuLoading: false,
     oddsBookmakerKey: "hkjc",
+    showAllBookmakers: false,
     techWindow: "10",        // '10' | '3'
     chartHoverIndex: -1,
     chartPointsMeta: [],
@@ -74,11 +82,10 @@
   }
 
   // -------------------------------------------------------------------------
-  // AUTOMATIC CONTINUOUS 8-SECOND WATER-LEVEL STREAM (ZERO MANUAL CLICKS)
+  // ZERO-LATENCY 1-SECOND SSE + XINQIU SPORTS (新球體育) REAL-TIME SYNC
   // -------------------------------------------------------------------------
-  const AUTO_POLL_SEC = 8;
-  let autoCountdown = AUTO_POLL_SEC;
   let isFetchingNow = false;
+  let sseConnected = false;
 
   function updateAutoCapsule(fetching = false) {
     const cap = document.getElementById("auto-stream-indicator");
@@ -86,11 +93,11 @@
     if (!cap || !lbl) return;
     cap.classList.toggle("is-fetching", fetching);
     if (fetching) {
-      lbl.textContent = "自動抓取水位中…";
+      lbl.textContent = "新球秒級同步中…";
     } else if (state.liveApiAvailable) {
-      lbl.textContent = `自動抓取中 · ${autoCountdown}s`;
+      lbl.textContent = sseConnected ? "新球實時 1s 同步" : "自動抓取水位中";
     } else {
-      lbl.textContent = "實盤快照模式";
+      lbl.textContent = "新球實盤快照模式";
     }
   }
 
@@ -109,11 +116,24 @@
       if (!state.overview && window.__YUCE_SNAPSHOT__ && window.__YUCE_SNAPSHOT__.overview) {
         state.liveApiAvailable = false;
         Object.assign(state.detailsCache, window.__YUCE_SNAPSHOT__.details || {});
+        const snapXq = window.__YUCE_SNAPSHOT__.xinqiu || {};
+        Object.keys(snapXq).forEach((mid) => {
+          Object.keys(snapXq[mid]).forEach((k) => {
+            const payload = snapXq[mid][k];
+            state.xinqiuCache[`${mid}_${k}`] = payload;
+            if (payload.all_details) {
+              Object.keys(payload.all_details).forEach((oid) => {
+                state.xinqiuDetailCache[`${mid}_${k}_${oid}`] = payload.all_details[oid];
+              });
+            } else if (payload.default_odds_id && payload.default_ticks) {
+              state.xinqiuDetailCache[`${mid}_${k}_${payload.default_odds_id}`] = payload.default_ticks;
+            }
+          });
+        });
         applyOverviewData(window.__YUCE_SNAPSHOT__.overview);
       }
     } finally {
       isFetchingNow = false;
-      autoCountdown = AUTO_POLL_SEC;
       updateAutoCapsule(false);
     }
   }
@@ -122,7 +142,7 @@
     state.overview = data;
     const statusLbl = document.getElementById("sync-status-label");
     if (statusLbl) {
-      const modeTag = state.liveApiAvailable ? "球探自動抓取 · 初→即水位實時更新" : "球探實盤快照模式";
+      const modeTag = state.liveApiAvailable ? "新球體育 1 秒級實時同步" : "新球體育實盤快照";
       statusLbl.textContent = `${modeTag} · ${data.updated_at || ""}`;
     }
 
@@ -148,6 +168,7 @@
       if (preferred) {
         state.selectedMatchId = preferred.id;
         ensureMatchDetail(preferred.id, false);
+        ensureXinqiuCompanies(preferred.id, 0, state.xinqiuIsHalf, false);
       }
     }
 
@@ -155,6 +176,78 @@
     renderTicker();
     renderMatchStream();
     renderInspector();
+  }
+
+  async function ensureXinqiuCompanies(matchId, oddskind = 0, isHalf = 0, force = false) {
+    if (!matchId) return;
+    const cKey = `${matchId}_${oddskind}_${isHalf}`;
+    if (!force && state.xinqiuCache[cKey]) {
+      const cached = state.xinqiuCache[cKey];
+      if (!state.xinqiuSelectedOddsId || !(cached.companies || []).some((c) => c.main_odds_id === state.xinqiuSelectedOddsId)) {
+        state.xinqiuSelectedOddsId = cached.default_odds_id || (cached.companies?.[0]?.main_odds_id || "");
+      }
+      renderInspector();
+      return;
+    }
+    if (!state.liveApiAvailable) {
+      renderInspector();
+      return;
+    }
+    state.xinqiuLoading = true;
+    renderInspector();
+    try {
+      const res = await fetch(`/api/xinqiu/${encodeURIComponent(matchId)}?oddskind=${oddskind}&isHalf=${isHalf}`, {
+        cache: "no-store",
+      });
+      if (res.ok) {
+        const data = await res.json();
+        state.xinqiuCache[cKey] = data;
+        if (data.all_details) {
+          Object.keys(data.all_details).forEach((oid) => {
+            state.xinqiuDetailCache[`${cKey}_${oid}`] = data.all_details[oid];
+          });
+        } else if (data.default_odds_id && data.default_ticks) {
+          state.xinqiuDetailCache[`${cKey}_${data.default_odds_id}`] = data.default_ticks;
+        }
+        if (!state.xinqiuSelectedOddsId || !(data.companies || []).some((c) => c.main_odds_id === state.xinqiuSelectedOddsId)) {
+          state.xinqiuSelectedOddsId = data.default_odds_id || (data.companies?.[0]?.main_odds_id || "");
+        }
+      }
+    } catch (_e) {
+    } finally {
+      state.xinqiuLoading = false;
+      renderInspector();
+    }
+  }
+
+  async function ensureXinqiuDetail(matchId, oddskind, isHalf, oddsId, force = false) {
+    if (!matchId || !oddsId) return;
+    const dKey = `${matchId}_${oddskind}_${isHalf}_${oddsId}`;
+    state.xinqiuSelectedOddsId = oddsId;
+    if (!force && state.xinqiuDetailCache[dKey]) {
+      renderInspector();
+      return;
+    }
+    if (!state.liveApiAvailable) {
+      renderInspector();
+      return;
+    }
+    state.xinqiuLoading = true;
+    renderInspector();
+    try {
+      const res = await fetch(
+        `/api/xinqiu-detail/${encodeURIComponent(matchId)}?oddskind=${oddskind}&oddsid=${encodeURIComponent(oddsId)}&isHalf=${isHalf}`,
+        { cache: "no-store" }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        state.xinqiuDetailCache[dKey] = data.ticks || [];
+      }
+    } catch (_e) {
+    } finally {
+      state.xinqiuLoading = false;
+      renderInspector();
+    }
   }
 
   async function ensureMatchDetail(matchId, forceRefresh = false) {
@@ -185,7 +278,6 @@
         pickDefaultBookmakerForMatch(matchId);
       }
     } catch (_e) {
-      // Keep graceful overview-level display if offline
     } finally {
       if (state.loadingDetailId === matchId) state.loadingDetailId = null;
       renderMatchStream();
@@ -205,42 +297,72 @@
     }
   }
 
+  function applyLiveDeltaPatch(msg) {
+    if (!state.overview) return;
+    if (msg.updated_at) {
+      state.overview.updated_at = msg.updated_at;
+      const statusLbl = document.getElementById("sync-status-label");
+      if (statusLbl) statusLbl.textContent = `新球體育 1 秒級實時同步 · ${msg.updated_at}`;
+    }
+    const patches = msg.patches || [];
+    const byId = new Map(state.overview.matches.map((m, i) => [m.id, i]));
+    let selectedTouched = false;
+    patches.forEach((pm) => {
+      const idx = byId.get(pm.id);
+      if (idx !== undefined) {
+        state.overview.matches[idx] = pm;
+        state.flashingIds.add(pm.id);
+        if (pm.id === state.selectedMatchId) selectedTouched = true;
+      }
+    });
+    if (msg.flashes && msg.flashes.length) {
+      state.overview.recent_changes = [...msg.flashes, ...(state.overview.recent_changes || [])].slice(0, 25);
+    }
+    renderTicker();
+    renderMatchStream();
+    if (selectedTouched) {
+      renderInspector();
+      // If currently viewing Xinqiu odds for this match, silently refresh its live tick list too!
+      if (state.inspectorTab === "odds" && state.oddsChartMarket.startsWith("xq")) {
+        const kind = Number(state.oddsChartMarket.slice(2));
+        ensureXinqiuDetail(state.selectedMatchId, kind, state.xinqiuIsHalf, state.xinqiuSelectedOddsId, true);
+      }
+    }
+    setTimeout(() => {
+      patches.forEach((pm) => state.flashingIds.delete(pm.id));
+    }, 1500);
+  }
+
   function connectLiveStream() {
     try {
       const es = new EventSource("/api/stream");
+      es.onopen = () => {
+        sseConnected = true;
+        updateAutoCapsule(false);
+      };
       es.onmessage = async (ev) => {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type === "sync") {
+          if (msg.type === "connected") {
+            sseConnected = true;
+            updateAutoCapsule(false);
+          } else if (msg.type === "delta") {
+            // Instant sub-second in-place live score & water patch!
+            applyLiveDeltaPatch(msg);
+          } else if (msg.type === "sync") {
             (msg.flashes || []).forEach((fl) => state.flashingIds.add(fl.match_id));
             await loadOverview();
-            if (state.selectedMatchId && state.liveApiAvailable) {
-              ensureMatchDetail(state.selectedMatchId, false);
-            }
             setTimeout(() => {
               state.flashingIds.clear();
-            }, 1800);
+            }, 1600);
           }
         } catch (_e) {}
       };
       es.onerror = () => {
-        es.close();
+        sseConnected = false;
+        updateAutoCapsule(false);
       };
     } catch (_e) {}
-
-    // Smooth 1-second auto-countdown & automatic 8-second continuous fetch
-    setInterval(async () => {
-      if (!state.liveApiAvailable || isFetchingNow) return;
-      autoCountdown -= 1;
-      if (autoCountdown <= 0) {
-        await loadOverview();
-        if (state.selectedMatchId && state.liveApiAvailable) {
-          ensureMatchDetail(state.selectedMatchId, false);
-        }
-      } else {
-        updateAutoCapsule(false);
-      }
-    }, 1000);
   }
 
   // -------------------------------------------------------------------------
@@ -255,6 +377,8 @@
         const hay = `${m.home_hk} ${m.away_hk} ${m.home_en} ${m.away_en} ${m.league_hk} ${m.hkjc_code}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
+
+      if (state.outerLeague !== "all" && m.league_hk !== state.outerLeague) return false;
 
       if (state.mode === "hkjc") {
         if (!m.is_hkjc) return false;
@@ -276,7 +400,6 @@
 
       // Outer mode
       if (state.outerStatus !== "all" && m.status.group !== state.outerStatus) return false;
-      if (state.outerLeague !== "all" && m.league_hk !== state.outerLeague) return false;
       return true;
     });
 
@@ -295,10 +418,24 @@
     return list;
   }
 
+  function buildLeaguePickerButtonHtml() {
+    const totalLeagues = (state.overview?.leagues || []).length;
+    const isChosen = state.outerLeague !== "all";
+    const clearTag = isChosen
+      ? `<span data-clear-league="1" style="margin-left:4px;opacity:.85;font-weight:800" title="清除聯賽篩選">✕</span>`
+      : `<span style="opacity:.75">▾</span>`;
+    return `
+      <button type="button" class="filter-chip tabular ${isChosen ? "is-active" : ""}" data-open-league-picker="1">
+        <span>聯賽：${isChosen ? esc(state.outerLeague) : `全部 (${totalLeagues})`}</span>
+        ${clearTag}
+      </button>`;
+  }
+
   function renderSubfilters() {
     const wrap = document.getElementById("subfilter-chips");
     if (!wrap || !state.overview) return;
     const c = state.overview.counts || {};
+    const leagueBtn = buildLeaguePickerButtonHtml();
 
     if (state.mode === "hkjc") {
       const hkjcTabs = [
@@ -309,15 +446,17 @@
         { id: "goals", label: "入球大細精選", cnt: c.hkjc_goals || 0 },
         { id: "live_soon", label: "即場滾球 / 臨場", cnt: c.hkjc_live_soon || 0 },
       ];
-      wrap.innerHTML = hkjcTabs
-        .map(
-          (t) => `
+      wrap.innerHTML =
+        leagueBtn +
+        hkjcTabs
+          .map(
+            (t) => `
           <button type="button" class="filter-chip hkjc-chip tabular ${state.hkjcSub === t.id ? "is-active" : ""}" data-hkjc-sub="${t.id}">
             <span>${esc(t.label)}</span>
             <span>(${t.cnt})</span>
           </button>`
-        )
-        .join("");
+          )
+          .join("");
       return;
     }
 
@@ -328,25 +467,26 @@
         { id: "ah_top", label: "讓球亞盤強勢" },
         { id: "ou_top", label: "入球大細強勢" },
       ];
-      wrap.innerHTML = eliteTabs
-        .map(
-          (t) => `
+      wrap.innerHTML =
+        leagueBtn +
+        eliteTabs
+          .map(
+            (t) => `
           <button type="button" class="filter-chip ${state.eliteSub === t.id ? "is-active" : ""}" data-elite-sub="${t.id}">
             <span>${esc(t.label)}</span>
           </button>`
-        )
-        .join("");
+          )
+          .join("");
       return;
     }
 
-    // Outer full-slate mode: Status chips + Top League chips
+    // Outer full-slate mode: Searchable League Picker button + Status chips
     const stTabs = [
       { id: "all", label: `全部外圍 (${c.total_outer || 0})` },
       { id: "live", label: `即場滾球 (${c.live || 0})` },
       { id: "upcoming", label: `未開賽 (${c.upcoming || 0})` },
       { id: "finished", label: "已完場" },
     ];
-    const leagues = (state.overview.leagues || []).slice(0, 14);
     const stHtml = stTabs
       .map(
         (t) => `
@@ -356,23 +496,67 @@
       )
       .join("");
 
-    const lgAllBtn = `
-      <button type="button" class="filter-chip ${state.outerLeague === "all" ? "is-active" : ""}" data-outer-league="all">
-        <span>所有聯賽</span>
+    wrap.innerHTML = leagueBtn + stHtml;
+  }
+
+  function openLeaguePicker() {
+    const backdrop = document.getElementById("league-picker-backdrop");
+    const input = document.getElementById("league-search-input");
+    if (!backdrop) return;
+    state.leagueSearchQuery = "";
+    if (input) input.value = "";
+    renderLeaguePickerGrid();
+    backdrop.hidden = false;
+    if (input) setTimeout(() => input.focus(), 40);
+  }
+
+  function renderLeaguePickerGrid() {
+    const grid = document.getElementById("league-picker-grid");
+    const sumEl = document.getElementById("league-sheet-summary");
+    const hkBtn = document.getElementById("btn-league-hkjc-only");
+    if (!grid || !state.overview) return;
+
+    if (hkBtn) hkBtn.classList.toggle("is-active", state.leagueHkjcOnly);
+
+    const q = state.leagueSearchQuery.trim().toLowerCase();
+    const allLeagues = state.overview.leagues || [];
+    const filtered = allLeagues.filter((lg) => {
+      if (state.leagueHkjcOnly && !lg.hkjc_count) return false;
+      if (q && !String(lg.name || "").toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    if (sumEl) {
+      sumEl.textContent = `顯示 ${filtered.length} / ${allLeagues.length} 個聯賽 · 點擊即可篩選`;
+    }
+
+    const allCard = `
+      <button type="button" class="league-item-btn ${state.outerLeague === "all" ? "is-active" : ""}" data-pick-league="all">
+        <span class="league-item-name">
+          <span class="league-dot" style="background:var(--accent-cyan)"></span>
+          <span>全部聯賽</span>
+        </span>
+        <span class="league-item-cnt">${state.overview.counts?.total_outer || 0} 場</span>
       </button>`;
 
-    const lgHtml = leagues
+    const itemsHtml = filtered
       .map(
         (lg) => `
-        <button type="button" class="filter-chip tabular ${state.outerLeague === lg.name ? "is-active" : ""}" data-outer-league="${esc(lg.name)}">
-          <span class="league-dot" style="background:${esc(lg.color)}"></span>
-          <span>${esc(lg.name)}</span>
-          <span>${lg.count}</span>
+        <button type="button" class="league-item-btn ${state.outerLeague === lg.name ? "is-active" : ""}" data-pick-league="${esc(lg.name)}">
+          <span class="league-item-name">
+            <span class="league-dot" style="background:${esc(lg.color)}"></span>
+            <span>${esc(lg.name)}</span>
+          </span>
+          <span class="league-item-cnt">
+            ${lg.hkjc_count ? `<span style="color:var(--accent-hkjc);font-weight:700">馬${lg.hkjc_count}</span> · ` : ""}${lg.count}
+          </span>
         </button>`
       )
       .join("");
 
-    wrap.innerHTML = stHtml + `<span style="opacity:.25;padding:0 2px">|</span>` + lgAllBtn + lgHtml;
+    grid.innerHTML =
+      (!q ? allCard : "") +
+      (itemsHtml || `<div style="grid-column:1/-1;text-align:center;padding:24px;color:var(--text-tertiary)">找不到包含「${esc(state.leagueSearchQuery)}」的聯賽</div>`);
   }
 
   function renderTicker() {
@@ -751,49 +935,65 @@
       </div>`;
   }
 
-  // --- TAB 2: CONTINUOUS OPENING -> LIVE WATER TRAJECTORY & MULTI-BOOKMAKER MATRIX ---
+  // --- TAB 2: XINQIU SPORTS (新球體育) COMPLETE WATER-LEVELS & 詳細變化 ---
+  function getXinqiuMarketMeta() {
+    const map = {
+      xq0: { kind: 0, title: "新球體育 · 讓球完整變水", labels: ["主隊水位", "客隊水位"] },
+      xq1: { kind: 1, title: "新球體育 · 總進球完整變水", labels: ["大球水位", "細球水位"] },
+      xq2: { kind: 2, title: "新球體育 · 角球讓球完整變水", labels: ["主角水位", "客角水位"] },
+      xq3: { kind: 3, title: "新球體育 · 角球大小完整變水", labels: ["大角水位", "細角水位"] },
+    };
+    return map[state.oddsChartMarket] || null;
+  }
+
   function getActiveChartSeries(m, det) {
-    const ah = m.odds?.ah || {};
-    const ou = m.odds?.ou || {};
-    const rec = det?.recorded_ticks || {};
-
-    if (state.oddsChartMarket === "ah") {
-      const pts = (rec.ah && rec.ah.length >= 2)
-        ? rec.ah.map((p) => ({ time: p.time, a: p.v1, b: p.v2, mid: p.line, stage: p.stage }))
+    const xqMeta = getXinqiuMarketMeta();
+    if (xqMeta) {
+      const cKey = `${m.id}_${xqMeta.kind}_${state.xinqiuIsHalf}`;
+      const payload = state.xinqiuCache[cKey];
+      const activeOid = state.xinqiuSelectedOddsId || payload?.default_odds_id || "";
+      const ticks = state.xinqiuDetailCache[`${cKey}_${activeOid}`] || payload?.default_ticks || [];
+      if (ticks.length > 0) {
+        let sampled = ticks;
+        if (ticks.length > 40) {
+          const step = (ticks.length - 1) / 39;
+          sampled = [];
+          for (let i = 0; i < 39; i++) sampled.push(ticks[Math.round(i * step)]);
+          sampled.push(ticks[ticks.length - 1]);
+        }
+        return {
+          title: `${xqMeta.title}（共 ${ticks.length} 次變水）`,
+          labels: xqMeta.labels,
+          points: sampled.map((t) => ({ time: t.time, a: t.home, mid: t.line, b: t.away, stage: t.stage })),
+          rawTicks: ticks,
+          is3Way: false,
+        };
+      }
+      // Graceful fallback to overview AH/OU while loading
+      const ah = m.odds?.ah || {};
+      const ou = m.odds?.ou || {};
+      const fb = xqMeta.kind === 1
+        ? [
+            { time: "初盤", a: ou.open_over, b: ou.open_under, mid: ou.open_line, stage: "初" },
+            { time: "即時", a: ou.live_over ?? ou.open_over, b: ou.live_under ?? ou.open_under, mid: ou.live_line ?? ou.open_line, stage: "即" },
+          ]
         : [
-            { time: "初盤", a: ah.open_home, b: ah.open_away, mid: ah.open_line, stage: "初盤" },
-            { time: "即時", a: ah.live_home ?? ah.open_home, b: ah.live_away ?? ah.open_away, mid: ah.live_line ?? ah.open_line, stage: "即時" },
-            ...(ah.run_home ? [{ time: "滾球即時", a: ah.run_home, b: ah.run_away, mid: ah.run_line, stage: "滾球" }] : []),
-          ].filter((x) => x.a != null && x.b != null);
+            { time: "初盤", a: ah.open_home, b: ah.open_away, mid: ah.open_line, stage: "初" },
+            { time: "即時", a: ah.live_home ?? ah.open_home, b: ah.live_away ?? ah.open_away, mid: ah.live_line ?? ah.open_line, stage: "即" },
+          ];
       return {
-        title: "讓球亞盤水位走勢（初盤 → 即時連續追蹤）",
-        labels: ["主隊水位", "客隊水位"],
-        points: pts,
+        title: `${xqMeta.title}（自動抓取中…）`,
+        labels: xqMeta.labels,
+        points: fb.filter((x) => x.a != null && x.b != null),
+        rawTicks: [],
         is3Way: false,
       };
     }
 
-    if (state.oddsChartMarket === "ou") {
-      const pts = (rec.ou && rec.ou.length >= 2)
-        ? rec.ou.map((p) => ({ time: p.time, a: p.v1, b: p.v2, mid: p.line, stage: p.stage }))
-        : [
-            { time: "初盤", a: ou.open_over, b: ou.open_under, mid: ou.open_line, stage: "初盤" },
-            { time: "即時", a: ou.live_over ?? ou.open_over, b: ou.live_under ?? ou.open_under, mid: ou.live_line ?? ou.open_line, stage: "即時" },
-            ...(ou.run_over ? [{ time: "滾球即時", a: ou.run_over, b: ou.run_under, mid: ou.run_line, stage: "滾球" }] : []),
-          ].filter((x) => x.a != null && x.b != null);
-      return {
-        title: "大小球水位走勢（初盤 → 即時連續追蹤）",
-        labels: ["大球水位", "細球水位"],
-        points: pts,
-        is3Way: false,
-      };
-    }
-
-    // 1X2 timestamped bookmaker history from 1x2d.titan007.com
+    // 1X2 (勝平負) timestamped bookmaker history from 1x2d.titan007.com
     const hists = det?.eu_detail?.histories || {};
     const rawTicks = hists[state.oddsBookmakerKey] || [];
     if (rawTicks.length > 0) {
-      // Sample cleanly up to 36 chronological points keeping opening & latest live exact
       let sampled = rawTicks;
       if (rawTicks.length > 36) {
         const step = (rawTicks.length - 1) / 35;
@@ -802,7 +1002,7 @@
         sampled.push(rawTicks[rawTicks.length - 1]);
       }
       return {
-        title: `標準歐賠逐時水位走勢（共 ${rawTicks.length} 次變水紀錄）`,
+        title: `勝平負逐時水位走勢（共 ${rawTicks.length} 次變水紀錄）`,
         labels: ["主勝", "和局", "客勝"],
         points: sampled.map((t) => ({ time: t.time, a: t.home, mid: t.draw, b: t.away, stage: t.stage })),
         rawTicks,
@@ -818,7 +1018,7 @@
     if (baseOpen.length >= 3 && baseOpen[0]) pts.push({ time: "初盤", a: baseOpen[0], mid: baseOpen[1], b: baseOpen[2], stage: "初盤" });
     if (baseLive.length >= 3 && baseLive[0]) pts.push({ time: "即時", a: baseLive[0], mid: baseLive[1], b: baseLive[2], stage: "即時" });
     return {
-      title: "標準主客和初盤 → 即時走勢",
+      title: "勝平負初盤 → 即時走勢",
       labels: ["主勝", "和局", "客勝"],
       points: pts,
       rawTicks: [],
@@ -826,121 +1026,242 @@
     };
   }
 
+  function stepDeltaHtml(prevVal, curVal) {
+    if (prevVal == null || curVal == null) return "";
+    const diff = Number(curVal) - Number(prevVal);
+    if (Math.abs(diff) < 0.004) return "";
+    const sign = diff > 0 ? "+" : "";
+    const cls = diff < 0 ? "delta-down" : "delta-up";
+    const arrow = diff < 0 ? "↓" : "↑";
+    return `<span class="tick-delta ${cls}">${sign}${diff.toFixed(2)}${arrow}</span>`;
+  }
+
   function renderTabOdds(m, det) {
-    const euBooks = det?.eu_detail?.bookmakers || [];
-    const hists = det?.eu_detail?.histories || {};
-    const xmlBooks = Object.values(m.bookmakers || {});
+    const xqMeta = getXinqiuMarketMeta();
     const series = getActiveChartSeries(m, det);
 
-    const bkSelectorHtml =
-      state.oddsChartMarket === "eu" && euBooks.length
-        ? `
-          <div class="chip-scroll">
-            ${euBooks
-              .filter((b) => (hists[b.key] || []).length > 0)
-              .map(
-                (b) => `
-                <button type="button" class="filter-chip ${state.oddsBookmakerKey === b.key ? "is-active" : ""}" data-odds-bk="${esc(b.key)}">
-                  <span>${esc(b.name)}</span>
-                  <span class="tabular" style="opacity:.7">(${(hists[b.key] || []).length})</span>
-                </button>`
-              )
-              .join("")}
+    const marketBarHtml = `
+      <div class="chart-toolbar">
+        <div class="chip-scroll" style="flex:1">
+          <button type="button" class="filter-chip ${state.oddsChartMarket === "xq0" ? "is-active" : ""}" data-chart-mkt="xq0">讓球</button>
+          <button type="button" class="filter-chip ${state.oddsChartMarket === "xq1" ? "is-active" : ""}" data-chart-mkt="xq1">總進球</button>
+          <button type="button" class="filter-chip ${state.oddsChartMarket === "eu" ? "is-active" : ""}" data-chart-mkt="eu">勝平負 (馬會+全外圍)</button>
+          <button type="button" class="filter-chip ${state.oddsChartMarket === "xq2" ? "is-active" : ""}" data-chart-mkt="xq2">角球讓球</button>
+          <button type="button" class="filter-chip ${state.oddsChartMarket === "xq3" ? "is-active" : ""}" data-chart-mkt="xq3">角球大小</button>
+        </div>
+        ${
+          xqMeta
+            ? `
+          <div class="segmented-capsule" style="flex-shrink:0">
+            <button type="button" class="seg-btn ${state.xinqiuIsHalf === 0 ? "is-active" : ""}" data-xq-half="0" style="padding:4px 10px;font-size:11.5px">全場</button>
+            <button type="button" class="seg-btn ${state.xinqiuIsHalf === 1 ? "is-active" : ""}" data-xq-half="1" style="padding:4px 10px;font-size:11.5px">半場</button>
           </div>`
-        : "";
+            : ""
+        }
+      </div>`;
 
-    // Build chronological tick log table (latest 14 ticks)
-    const tickRows = (series.rawTicks && series.rawTicks.length
-      ? series.rawTicks.slice().reverse().slice(0, 14)
-      : series.points.slice().reverse()
-    );
+    // --- MODE A: XINQIU SPORTS SPLIT-PANE 公司 | 詳細變化 (photo-1.png!) ---
+    if (xqMeta) {
+      const cKey = `${m.id}_${xqMeta.kind}_${state.xinqiuIsHalf}`;
+      const payload = state.xinqiuCache[cKey];
+      const companies = payload?.companies || [];
+      const activeOid = state.xinqiuSelectedOddsId || payload?.default_odds_id || (companies[0]?.main_odds_id || "");
+      const activeComp = companies.find((c) => c.lines.some((l) => l.odds_id === activeOid)) || companies[0] || null;
+      const ticks = state.xinqiuDetailCache[`${cKey}_${activeOid}`] || (activeOid === payload?.default_odds_id ? payload?.default_ticks : []) || [];
+
+      const chrono = ticks.map((r, i) => ({ ...r, prev: i > 0 ? ticks[i - 1] : null }));
+      const descTicks = chrono.slice().reverse();
+
+      const compButtonsHtml = companies.length
+        ? companies
+            .map((c) => {
+              const isAct = activeComp && c.company_id === activeComp.company_id;
+              return `
+                <button type="button" class="xq-comp-btn ${c.is_hkjc ? "is-hkjc" : ""} ${isAct ? "is-active" : ""}" data-xq-oid="${esc(c.main_odds_id)}">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.name)}</span>
+                  ${isAct ? `<span>▸</span>` : ""}
+                </button>`;
+            })
+            .join("")
+        : `<div style="padding:14px 10px;font-size:11.5px;color:var(--text-tertiary)">${state.xinqiuLoading ? "正在從新球體育抓取…" : "暫無公司開盤"}</div>`;
+
+      const linePillsHtml =
+        activeComp && activeComp.lines.length > 1
+          ? `
+            <div class="chip-scroll" style="padding:6px 10px;border-bottom:1px solid var(--divider)">
+              ${activeComp.lines
+                .map(
+                  (ln, idx) => `
+                  <button type="button" class="filter-chip tabular ${ln.odds_id === activeOid ? "is-active" : ""}" data-xq-oid="${esc(ln.odds_id)}" style="padding:3px 9px;font-size:11px">
+                    ${idx === 0 ? "主盤" : `副盤${idx}`} (${ln.live_line ?? "—"})
+                  </button>`
+                )
+                .join("")}
+            </div>`
+          : "";
+
+      const detailRowsHtml = descTicks.length
+        ? descTicks
+            .map((r) => {
+              const hCls = r.prev && r.home != null && r.prev.home != null
+                ? (r.home < r.prev.home ? "delta-down" : (r.home > r.prev.home ? "delta-up" : ""))
+                : "";
+              const aCls = r.prev && r.away != null && r.prev.away != null
+                ? (r.away < r.prev.away ? "delta-down" : (r.away > r.prev.away ? "delta-up" : ""))
+                : "";
+              const stCls = r.stage === "滾" ? "is-run" : (r.stage === "早" ? "is-early" : "");
+              return `
+                <div class="xq-tick-row tabular">
+                  <span style="color:var(--text-tertiary)">${esc(r.time)}</span>
+                  <span class="xq-stage ${stCls}">${esc(r.stage)}</span>
+                  <span class="${hCls}" style="font-weight:700;text-align:right">${fmtOdds(r.home)}</span>
+                  <span style="text-align:center;font-weight:700">${esc(r.line != null ? r.line : "—")}</span>
+                  <span class="${aCls}" style="font-weight:700;text-align:right">${fmtOdds(r.away)}</span>
+                </div>`;
+            })
+            .join("")
+        : `<div style="padding:26px 14px;text-align:center;font-size:12px;color:var(--text-tertiary)">${state.xinqiuLoading ? "正在從新球體育即時讀取詳細變化…" : "點擊左側莊家載入完整變水紀錄"}</div>`;
+
+      return `
+        <div class="surface-tile" style="display:flex;flex-direction:column;gap:10px">
+          ${marketBarHtml}
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="tile-kicker tabular" id="chart-hover-readout">${esc(series.title)}</span>
+            <span class="hkjc-badge tabular">新球體育 · ${companies.length} 家莊家</span>
+          </div>
+          <div class="canvas-frame">
+            <canvas id="odds-trend-canvas"></canvas>
+          </div>
+        </div>
+
+        <div class="xq-split">
+          <div class="xq-comp-list">
+            <div class="xq-comp-hdr">
+              <span>公司 (${companies.length})</span>
+            </div>
+            ${compButtonsHtml}
+          </div>
+          <div class="xq-detail-pane">
+            <div class="xq-detail-hdr tabular">
+              <span>${activeComp ? esc(activeComp.name) : "詳細變化"} · 詳細變化</span>
+              <span style="color:var(--accent-cyan)">共 ${descTicks.length} 次</span>
+            </div>
+            ${linePillsHtml}
+            <div class="xq-tick-row" style="font-size:10.5px;color:var(--text-tertiary);background:hsla(0,0%,100%,0.02)">
+              <span>變水時間</span>
+              <span style="text-align:center">盤</span>
+              <span style="text-align:right">${xqMeta.kind === 1 || xqMeta.kind === 3 ? "大水" : "主水"}</span>
+              <span style="text-align:center">盤口</span>
+              <span style="text-align:right">${xqMeta.kind === 1 || xqMeta.kind === 3 ? "細水" : "客水"}</span>
+            </div>
+            ${detailRowsHtml}
+          </div>
+        </div>`;
+    }
+
+    // --- MODE B: 1X2 (勝平負) ALL OUTER BOOKMAKERS + HKJC COMPLETE LOG ---
+    const euBooks = det?.eu_detail?.bookmakers || [];
+    const hists = det?.eu_detail?.histories || {};
+    const booksWithHist = euBooks.filter((b) => (hists[b.key] || []).length > 0);
+    const visibleChips = state.showAllBookmakers ? booksWithHist : booksWithHist.slice(0, 14);
+    const visibleTableBooks = state.showAllBookmakers ? euBooks : euBooks.slice(0, 16);
+
+    const chronoList =
+      series.rawTicks && series.rawTicks.length
+        ? series.rawTicks.map((r, i) => ({
+            seq: r.seq || i + 1,
+            time: r.time,
+            stage: r.stage || (i === 0 ? "初盤" : "變水"),
+            v1: r.home,
+            vm: r.draw,
+            v2: r.away,
+          }))
+        : series.points.map((r, i) => ({
+            seq: i + 1,
+            time: r.time,
+            stage: r.stage || (i === 0 ? "初盤" : "即時"),
+            v1: r.a,
+            vm: r.mid,
+            v2: r.b,
+          }));
+    const displayTicks = chronoList.map((row, idx) => ({ ...row, prev: idx > 0 ? chronoList[idx - 1] : null })).reverse();
 
     return `
       <div class="surface-tile" style="display:flex;flex-direction:column;gap:10px">
-        <div class="chart-toolbar">
-          <div class="segmented-capsule">
-            <button type="button" class="seg-btn ${state.oddsChartMarket === "eu" ? "is-active" : ""}" data-chart-mkt="eu" style="padding:5px 12px;font-size:12px">主客和 (含馬會)</button>
-            <button type="button" class="seg-btn ${state.oddsChartMarket === "ah" ? "is-active" : ""}" data-chart-mkt="ah" style="padding:5px 12px;font-size:12px">讓球亞盤水位</button>
-            <button type="button" class="seg-btn ${state.oddsChartMarket === "ou" ? "is-active" : ""}" data-chart-mkt="ou" style="padding:5px 12px;font-size:12px">大小球水位</button>
-          </div>
-          <span class="tile-kicker tabular" id="chart-hover-readout">${esc(series.title)}</span>
+        ${marketBarHtml}
+        <span class="tile-kicker tabular" id="chart-hover-readout">${esc(series.title)}</span>
+        <div class="chip-scroll">
+          ${visibleChips
+            .map(
+              (b) => `
+              <button type="button" class="filter-chip ${b.key === "hkjc" ? "hkjc-chip" : ""} ${state.oddsBookmakerKey === b.key ? "is-active" : ""}" data-odds-bk="${esc(b.key)}">
+                <span>${esc(b.name)}</span>
+                <span class="tabular" style="opacity:.75">(${(hists[b.key] || []).length}次)</span>
+              </button>`
+            )
+            .join("")}
+          ${
+            booksWithHist.length > 14
+              ? `<button type="button" class="filter-chip" id="btn-toggle-all-books">${state.showAllBookmakers ? "收起莊家" : `展開全部 (${booksWithHist.length}家)`}</button>`
+              : ""
+          }
         </div>
-
-        ${bkSelectorHtml}
-
         <div class="canvas-frame">
           <canvas id="odds-trend-canvas"></canvas>
         </div>
       </div>
 
-      ${
-        xmlBooks.length
-          ? `
-        <div class="surface-tile">
-          <div class="tile-kicker" style="margin-bottom:8px">主流外圍莊家 — 讓球亞盤 & 大小球即時水位橫向對照</div>
-          <div class="data-table-wrap tabular">
-            <table class="data-table">
-              <thead>
+      <div class="surface-tile">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px">
+          <span class="tile-kicker">勝平負完整變水紀錄（每一次變化全部列出）</span>
+          <span class="hkjc-badge tabular">共 ${displayTicks.length} 次</span>
+        </div>
+        <div class="ticks-scroll-wrap tabular">
+          <table class="data-table">
+            <thead>
+              <tr><th>#</th><th>更新時間</th><th>階段</th><th>主勝</th><th>和局</th><th>客勝</th></tr>
+            </thead>
+            <tbody>
+              ${displayTicks
+                .map(
+                  (r) => `
                 <tr>
-                  <th>莊家</th>
-                  <th>初盤讓球</th>
-                  <th>即時讓球盤</th>
-                  <th>主水 / 客水</th>
-                  <th>大小球盤</th>
-                  <th>大水 / 細水</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${xmlBooks
-                  .map(
-                    (bk) => `
-                  <tr>
-                    <td><strong>${esc(bk.name)}</strong></td>
-                    <td>${esc(bk.ah_open_line != null ? bk.ah_open_line : "—")}</td>
-                    <td>${esc(bk.ah_live_line_cn || "—")}</td>
-                    <td><strong>${fmtOdds(bk.ah_home)}</strong> / ${fmtOdds(bk.ah_away)}</td>
-                    <td>${bk.ou_live_line != null ? `${bk.ou_live_line} 球` : "—"}</td>
-                    <td><strong>${fmtOdds(bk.ou_over)}</strong> / ${fmtOdds(bk.ou_under)}</td>
-                  </tr>`
-                  )
-                  .join("")}
-              </tbody>
-            </table>
-          </div>
-        </div>`
-          : ""
-      }
+                  <td style="color:var(--text-tertiary)">#${r.seq}</td>
+                  <td>${esc(r.time)}</td>
+                  <td><span class="res-tag ${r.stage === "初盤" ? "res-draw" : "res-win"}">${esc(r.stage)}</span></td>
+                  <td><strong>${fmtOdds(r.v1)}</strong>${r.prev ? stepDeltaHtml(r.prev.v1, r.v1) : ""}</td>
+                  <td><strong>${fmtOdds(r.vm)}</strong>${r.prev ? stepDeltaHtml(r.prev.vm, r.vm) : ""}</td>
+                  <td><strong>${fmtOdds(r.v2)}</strong>${r.prev ? stepDeltaHtml(r.prev.v2, r.v2) : ""}</td>
+                </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
 
       ${
         euBooks.length
           ? `
         <div class="surface-tile">
-          <div class="tile-kicker" style="margin-bottom:8px">香港馬會與國際莊家 — 初盤 vs 即時賠率及凱利指數 (Kelly)</div>
-          <div class="data-table-wrap tabular">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px">
+            <span class="tile-kicker">香港馬會 & 全部外圍莊家 (${euBooks.length} 家)</span>
+            ${euBooks.length > 16 ? `<button type="button" class="filter-chip" id="btn-toggle-all-books-tbl" style="padding:3px 10px;font-size:11px">${state.showAllBookmakers ? "只看主流" : `展開全部 ${euBooks.length} 家`}</button>` : ""}
+          </div>
+          <div class="ticks-scroll-wrap tabular">
             <table class="data-table">
               <thead>
-                <tr>
-                  <th>莊家</th>
-                  <th>初盤 (主/和/客)</th>
-                  <th>即時 (主/和/客)</th>
-                  <th>返還率</th>
-                  <th>凱利指數</th>
-                </tr>
+                <tr><th>莊家 (點擊看變水)</th><th>初盤 (主/和/客)</th><th>即時 (主/和/客)</th><th>返還率</th></tr>
               </thead>
               <tbody>
-                ${euBooks
+                ${visibleTableBooks
                   .map(
                     (b) => `
-                  <tr style="${b.key === "hkjc" ? "background:var(--accent-hkjc-soft)" : ""}">
-                    <td><strong>${esc(b.name)}</strong></td>
+                  <tr data-odds-bk="${esc(b.key)}" style="cursor:pointer;${b.key === "hkjc" ? "background:var(--accent-hkjc-soft)" : b.key === state.oddsBookmakerKey ? "background:var(--accent-cyan-soft)" : ""}">
+                    <td><strong>${esc(b.name)}</strong> <span style="color:var(--text-tertiary);font-size:10.5px">(${(hists[b.key] || []).length}次)</span></td>
                     <td>${fmtOdds(b.open[0])} / ${fmtOdds(b.open[1])} / ${fmtOdds(b.open[2])}</td>
-                    <td>
-                      <strong>${fmtOdds(b.live[0])}</strong>${deltaArrowHtml(b.open[0], b.live[0])} /
-                      <strong>${fmtOdds(b.live[1])}</strong>${deltaArrowHtml(b.open[1], b.live[1])} /
-                      <strong>${fmtOdds(b.live[2])}</strong>${deltaArrowHtml(b.open[2], b.live[2])}
-                    </td>
+                    <td><strong>${fmtOdds(b.live[0])}</strong>${deltaArrowHtml(b.open[0], b.live[0])} / <strong>${fmtOdds(b.live[1])}</strong>${deltaArrowHtml(b.open[1], b.live[1])} / <strong>${fmtOdds(b.live[2])}</strong>${deltaArrowHtml(b.open[2], b.live[2])}</td>
                     <td>${b.return_rate ? `${b.return_rate}%` : "—"}</td>
-                    <td>${b.kelly ? `${fmtOdds(b.kelly[0])} · ${fmtOdds(b.kelly[1])} · ${fmtOdds(b.kelly[2])}` : "—"}</td>
                   </tr>`
                   )
                   .join("")}
@@ -949,57 +1270,58 @@
           </div>
         </div>`
           : ""
-      }
-
-      <div class="surface-tile">
-        <div class="tile-kicker" style="margin-bottom:8px">初盤 → 即時逐次變水時間軸明細</div>
-        <div class="data-table-wrap tabular">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>更新時間</th>
-                <th>階段</th>
-                <th>${series.is3Way ? "主勝" : series.labels[0]}</th>
-                <th>${series.is3Way ? "和局" : "盤口"}</th>
-                <th>${series.is3Way ? "客勝" : series.labels[1]}</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${tickRows
-                .map((r) => {
-                  const v1 = r.home ?? r.a;
-                  const vm = r.draw ?? r.mid;
-                  const v2 = r.away ?? r.b;
-                  return `
-                    <tr>
-                      <td>${esc(r.time)}</td>
-                      <td><span class="res-tag ${r.stage === "初盤" ? "res-draw" : "res-win"}">${esc(r.stage || "變水")}</span></td>
-                      <td><strong>${fmtOdds(v1)}</strong></td>
-                      <td>${series.is3Way ? fmtOdds(vm) : esc(vm ?? "—")}</td>
-                      <td><strong>${fmtOdds(v2)}</strong></td>
-                    </tr>`;
-                })
-                .join("")}
-            </tbody>
-          </table>
-        </div>
-      </div>`;
+      }`;
   }
 
   function wireOddsTabControls(m, det) {
     document.querySelectorAll("[data-chart-mkt]").forEach((btn) => {
       btn.onclick = () => {
         state.oddsChartMarket = btn.dataset.chartMkt;
+        state.xinqiuSelectedOddsId = "";
+        state.chartHoverIndex = -1;
+        if (state.oddsChartMarket.startsWith("xq")) {
+          const kind = Number(state.oddsChartMarket.slice(2));
+          ensureXinqiuCompanies(m.id, kind, state.xinqiuIsHalf, false);
+        } else {
+          renderInspector();
+        }
+      };
+    });
+    document.querySelectorAll("[data-xq-half]").forEach((btn) => {
+      btn.onclick = () => {
+        state.xinqiuIsHalf = Number(btn.dataset.xqHalf);
+        state.xinqiuSelectedOddsId = "";
+        state.chartHoverIndex = -1;
+        if (state.oddsChartMarket.startsWith("xq")) {
+          const kind = Number(state.oddsChartMarket.slice(2));
+          ensureXinqiuCompanies(m.id, kind, state.xinqiuIsHalf, false);
+        }
+      };
+    });
+    document.querySelectorAll("[data-xq-oid]").forEach((btn) => {
+      btn.onclick = () => {
+        const oid = btn.dataset.xqOid;
+        const kind = state.oddsChartMarket.startsWith("xq") ? Number(state.oddsChartMarket.slice(2)) : 0;
+        state.chartHoverIndex = -1;
+        ensureXinqiuDetail(m.id, kind, state.xinqiuIsHalf, oid, false);
+      };
+    });
+    document.querySelectorAll("[data-odds-bk]").forEach((el) => {
+      el.onclick = () => {
+        state.oddsBookmakerKey = el.dataset.oddsBk;
+        state.oddsChartMarket = "eu";
         state.chartHoverIndex = -1;
         renderInspector();
       };
     });
-    document.querySelectorAll("[data-odds-bk]").forEach((btn) => {
-      btn.onclick = () => {
-        state.oddsBookmakerKey = btn.dataset.oddsBk;
-        state.chartHoverIndex = -1;
-        renderInspector();
-      };
+    ["btn-toggle-all-books", "btn-toggle-all-books-tbl"].forEach((id) => {
+      const btn = document.getElementById(id);
+      if (btn) {
+        btn.onclick = () => {
+          state.showAllBookmakers = !state.showAllBookmakers;
+          renderInspector();
+        };
+      }
     });
 
     const canvas = document.getElementById("odds-trend-canvas");
@@ -1497,16 +1819,65 @@
       });
     });
 
-    // Subfilter delegation
+    // Subfilter delegation (including Searchable League Picker trigger & 1-tap clear)
     const subWrap = document.getElementById("subfilter-chips");
     if (subWrap) {
       subWrap.addEventListener("click", (ev) => {
+        if (ev.target.closest("[data-clear-league]")) {
+          ev.stopPropagation();
+          state.outerLeague = "all";
+          renderSubfilters();
+          renderMatchStream();
+          return;
+        }
         const chip = ev.target.closest("button");
         if (!chip) return;
+        if (chip.dataset.openLeaguePicker) {
+          openLeaguePicker();
+          return;
+        }
         if (chip.dataset.hkjcSub) state.hkjcSub = chip.dataset.hkjcSub;
         if (chip.dataset.eliteSub) state.eliteSub = chip.dataset.eliteSub;
         if (chip.dataset.outerStatus) state.outerStatus = chip.dataset.outerStatus;
         if (chip.dataset.outerLeague) state.outerLeague = chip.dataset.outerLeague;
+        renderSubfilters();
+        renderMatchStream();
+      });
+    }
+
+    // Searchable League Picker Modal events
+    const lgBackdrop = document.getElementById("league-picker-backdrop");
+    const lgClose = document.getElementById("btn-close-league-sheet");
+    const lgSearch = document.getElementById("league-search-input");
+    const lgHkBtn = document.getElementById("btn-league-hkjc-only");
+    const lgGrid = document.getElementById("league-picker-grid");
+
+    if (lgClose && lgBackdrop) {
+      lgClose.addEventListener("click", () => { lgBackdrop.hidden = true; });
+    }
+    if (lgBackdrop) {
+      lgBackdrop.addEventListener("click", (ev) => {
+        if (ev.target === lgBackdrop) lgBackdrop.hidden = true;
+      });
+    }
+    if (lgSearch) {
+      lgSearch.addEventListener("input", () => {
+        state.leagueSearchQuery = lgSearch.value || "";
+        renderLeaguePickerGrid();
+      });
+    }
+    if (lgHkBtn) {
+      lgHkBtn.addEventListener("click", () => {
+        state.leagueHkjcOnly = !state.leagueHkjcOnly;
+        renderLeaguePickerGrid();
+      });
+    }
+    if (lgGrid && lgBackdrop) {
+      lgGrid.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-pick-league]");
+        if (!btn) return;
+        state.outerLeague = btn.dataset.pickLeague;
+        lgBackdrop.hidden = true;
         renderSubfilters();
         renderMatchStream();
       });
@@ -1545,10 +1916,13 @@
         if (!row) return;
         const mid = row.dataset.matchId;
         state.selectedMatchId = mid;
+        state.xinqiuSelectedOddsId = "";
         state.chartHoverIndex = -1;
         document.body.classList.add("mobile-detail-open");
         renderMatchStream();
         ensureMatchDetail(mid, false);
+        const kind = state.oddsChartMarket.startsWith("xq") ? Number(state.oddsChartMarket.slice(2)) : 0;
+        ensureXinqiuCompanies(mid, kind, state.xinqiuIsHalf, false);
       });
     }
 
@@ -1561,9 +1935,12 @@
         const mid = item.dataset.jumpMatch;
         state.selectedMatchId = mid;
         state.inspectorTab = "odds";
+        state.xinqiuSelectedOddsId = "";
         document.body.classList.add("mobile-detail-open");
         renderMatchStream();
         ensureMatchDetail(mid, false);
+        const kind = state.oddsChartMarket.startsWith("xq") ? Number(state.oddsChartMarket.slice(2)) : 0;
+        ensureXinqiuCompanies(mid, kind, state.xinqiuIsHalf, false);
       });
     }
 
@@ -1571,7 +1948,12 @@
     document.querySelectorAll(".insp-tab").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.inspectorTab = btn.dataset.tab;
-        renderInspector();
+        if (state.inspectorTab === "odds" && state.selectedMatchId && state.oddsChartMarket.startsWith("xq")) {
+          const kind = Number(state.oddsChartMarket.slice(2));
+          ensureXinqiuCompanies(state.selectedMatchId, kind, state.xinqiuIsHalf, false);
+        } else {
+          renderInspector();
+        }
       });
     });
 
@@ -1591,12 +1973,164 @@
       });
     }
 
+    initSwipeBackGesture();
+
     window.addEventListener("resize", () => {
       if (state.inspectorTab === "odds") {
         const m = getSelectedMatch();
         if (m) drawOddsCanvas(m, state.detailsCache[m.id]);
       }
     });
+  }
+
+  // Native iOS 2026 Interactive Right-Swipe Back Gesture
+  function initSwipeBackGesture() {
+    const panel = document.getElementById("match-inspector-panel");
+    const backdrop = document.getElementById("player-popover-backdrop");
+    if (!panel) return;
+
+    let indicator = document.getElementById("ios-swipe-back-pill");
+    if (!indicator) {
+      indicator = document.createElement("div");
+      indicator.id = "ios-swipe-back-pill";
+      indicator.className = "swipe-back-pill";
+      indicator.setAttribute("aria-hidden", "true");
+      indicator.textContent = "‹";
+      document.body.appendChild(indicator);
+    }
+
+    let startX = 0;
+    let startY = 0;
+    let startTime = 0;
+    let tracking = false;
+    let lockedHorizontal = false;
+    let isEdgeStart = false;
+    let lastDx = 0;
+
+    function resetIndicator() {
+      indicator.classList.remove("is-visible", "is-ready");
+      indicator.style.transform = "translate(-120%, -50%)";
+    }
+
+    function canSwipeTarget(target, edgeStart) {
+      if (edgeStart) return true;
+      const scroller = target.closest(".chip-scroll, .data-table-wrap, .inspector-tabs");
+      if (scroller && scroller.scrollLeft > 2) return false;
+      return true;
+    }
+
+    panel.addEventListener(
+      "touchstart",
+      (ev) => {
+        if (!document.body.classList.contains("mobile-detail-open")) return;
+        if (ev.touches.length !== 1) return;
+        const t = ev.touches[0];
+        isEdgeStart = t.clientX <= 56;
+        if (!canSwipeTarget(ev.target, isEdgeStart)) return;
+
+        startX = t.clientX;
+        startY = t.clientY;
+        startTime = performance.now();
+        tracking = true;
+        lockedHorizontal = false;
+        lastDx = 0;
+      },
+      { passive: true }
+    );
+
+    panel.addEventListener(
+      "touchmove",
+      (ev) => {
+        if (!tracking || ev.touches.length !== 1) return;
+        const t = ev.touches[0];
+        const dx = t.clientX - startX;
+        const dy = t.clientY - startY;
+
+        if (!lockedHorizontal) {
+          if (Math.abs(dy) > 14 && Math.abs(dy) > Math.abs(dx)) {
+            tracking = false;
+            return;
+          }
+          if (dx > 12 && dx > Math.abs(dy) * 1.3) {
+            lockedHorizontal = true;
+            panel.classList.remove("is-settling");
+            panel.classList.add("is-swiping");
+          } else {
+            return;
+          }
+        }
+
+        if (ev.cancelable) ev.preventDefault();
+        lastDx = Math.max(0, dx);
+        const w = window.innerWidth || 390;
+        const threshold = Math.min(110, w * 0.28);
+
+        panel.style.transform = `translateX(${lastDx}px)`;
+        const progress = Math.min(1, lastDx / threshold);
+        indicator.classList.add("is-visible");
+        indicator.classList.toggle("is-ready", progress >= 1);
+        indicator.style.transform = `translate(${Math.round(-120 + progress * 126)}%, -50%) scale(${(0.86 + progress * 0.18).toFixed(2)})`;
+      },
+      { passive: false }
+    );
+
+    function finishSwipe() {
+      if (!tracking) return;
+      tracking = false;
+      if (!lockedHorizontal) return;
+      lockedHorizontal = false;
+
+      const elapsed = Math.max(1, performance.now() - startTime);
+      const velocity = lastDx / elapsed; // px/ms
+      const w = window.innerWidth || 390;
+      const threshold = Math.min(110, w * 0.28);
+      const shouldDismiss = lastDx >= threshold || (lastDx >= 42 && velocity >= 0.42);
+
+      panel.classList.remove("is-swiping");
+      panel.classList.add("is-settling");
+      resetIndicator();
+
+      if (shouldDismiss) {
+        panel.style.transform = `translateX(${w}px)`;
+        panel.style.opacity = "0.65";
+        setTimeout(() => {
+          document.body.classList.remove("mobile-detail-open");
+          panel.classList.remove("is-settling");
+          panel.style.transform = "";
+          panel.style.opacity = "";
+        }, 235);
+      } else {
+        panel.style.transform = "translateX(0)";
+        setTimeout(() => {
+          panel.classList.remove("is-settling");
+          panel.style.transform = "";
+        }, 240);
+      }
+    }
+
+    panel.addEventListener("touchend", finishSwipe, { passive: true });
+    panel.addEventListener("touchcancel", finishSwipe, { passive: true });
+
+    // Also allow right-swipe on player bio popover sheet to dismiss it
+    if (backdrop) {
+      let pStartX = 0;
+      backdrop.addEventListener(
+        "touchstart",
+        (ev) => {
+          if (ev.touches.length === 1) pStartX = ev.touches[0].clientX;
+        },
+        { passive: true }
+      );
+      backdrop.addEventListener(
+        "touchend",
+        (ev) => {
+          if (ev.changedTouches.length === 1 && ev.changedTouches[0].clientX - pStartX > 65) {
+            backdrop.hidden = true;
+          }
+        },
+        { passive: true }
+      );
+    }
   }
 
   bindGlobalEvents();

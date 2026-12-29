@@ -49,6 +49,7 @@ def export_static_snapshot(max_details: int = 14) -> str:
         target_ids.insert(0, "3008439")
 
     details_map = {}
+    xinqiu_map = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         futs = {pool.submit(engine.get_match_detail, mid): mid for mid in target_ids}
         for fut, mid in futs.items():
@@ -59,9 +60,23 @@ def export_static_snapshot(max_details: int = 14) -> str:
             except Exception:
                 pass
 
+    # Pre-bundle Xinqiu Sports (新球體育) full companies + default 詳細變化 for top 8 matches
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        xq_futs = {}
+        for mid in target_ids[:8]:
+            xq_futs[pool.submit(engine.fetch_xinqiu_companies, mid, 0, 0)] = (mid, "0_0")
+            xq_futs[pool.submit(engine.fetch_xinqiu_companies, mid, 1, 0)] = (mid, "1_0")
+        for fut, (mid, key) in xq_futs.items():
+            try:
+                res = fut.result()
+                if res and res.get("companies"):
+                    xinqiu_map.setdefault(mid, {})[key] = res
+            except Exception:
+                pass
+
     # Refresh overview so enriched predictions are reflected
     overview = engine.get_overview_payload()
-    snap = {"overview": overview, "details": details_map}
+    snap = {"overview": overview, "details": details_map, "xinqiu": xinqiu_map}
     out_path = os.path.join(ROOT_DIR, "live_snapshot.js")
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("window.__YUCE_SNAPSHOT__ = ")
@@ -70,14 +85,26 @@ def export_static_snapshot(max_details: int = 14) -> str:
     return out_path
 
 
-def background_poller(interval_sec: int = 15) -> None:
+def fast_1s_delta_poller() -> None:
+    """Zero-latency 1-second incremental poller pushing score & water deltas over SSE."""
+    while True:
+        t0 = time.monotonic()
+        try:
+            engine.poll_fast_1s_deltas()
+        except Exception as exc:
+            sys.stderr.write(f"[1s-delta] warning: {exc}\n")
+        elapsed = time.monotonic() - t0
+        time.sleep(max(0.25, 1.0 - elapsed))
+
+
+def background_poller(interval_sec: int = 30) -> None:
+    """Full schedule & multi-bookmaker sync every 30s (1s live deltas handled by fast_1s_delta_poller)."""
     tick = 0
     while True:
         time.sleep(interval_sec)
         tick += 1
         try:
-            # Refresh HKJC 1x2 headers every 3rd cycle (~45s), bulk Asian/O-U/Live scores every 15s
-            engine.sync_all_matches(force_hkjc_refresh=(tick % 3 == 0))
+            engine.sync_all_matches(force_hkjc_refresh=(tick % 2 == 0))
         except Exception as exc:
             sys.stderr.write(f"[poller] sync warning: {exc}\n")
 
@@ -124,6 +151,23 @@ class YuceRequestHandler(BaseHTTPRequestHandler):
             self._send_json(engine.get_overview_payload())
             return
 
+        if path.startswith("/api/xinqiu-detail/"):
+            mid = path.split("/api/xinqiu-detail/", 1)[1].strip("/")
+            oddskind = int(qs.get("oddskind", ["0"])[0])
+            oddsid = qs.get("oddsid", [""])[0]
+            is_half = int(qs.get("isHalf", ["0"])[0])
+            ticks = engine.fetch_xinqiu_detail(mid, oddskind, oddsid, is_half)
+            self._send_json({"match_id": mid, "oddskind": oddskind, "odds_id": oddsid, "is_half": is_half, "ticks": ticks})
+            return
+
+        if path.startswith("/api/xinqiu/"):
+            mid = path.split("/api/xinqiu/", 1)[1].strip("/")
+            oddskind = int(qs.get("oddskind", ["0"])[0])
+            is_half = int(qs.get("isHalf", ["0"])[0])
+            res = engine.fetch_xinqiu_companies(mid, oddskind, is_half)
+            self._send_json(res)
+            return
+
         if path.startswith("/api/match/"):
             mid = path.split("/api/match/", 1)[1].strip("/")
             force = qs.get("refresh", ["0"])[0] == "1"
@@ -144,7 +188,7 @@ class YuceRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
 
-            q: "queue.Queue[dict]" = queue.Queue(maxsize=32)
+            q: "queue.Queue[dict]" = queue.Queue(maxsize=64)
             engine.subscribe_sse(q)
             try:
                 hello = json.dumps({"type": "connected", "updated_at": engine.last_sync_iso}, ensure_ascii=False)
@@ -152,7 +196,7 @@ class YuceRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 while True:
                     try:
-                        msg = q.get(timeout=18)
+                        msg = q.get(timeout=12)
                         payload = json.dumps(msg, ensure_ascii=False)
                         self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
                     except queue.Empty:
@@ -190,13 +234,13 @@ class YuceRequestHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Titan007 + HKJC Live Prediction Server")
+    parser = argparse.ArgumentParser(description="Xinqiu / Titan007 + HKJC Live 1s Prediction Server")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "18780")))
     parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--export-snapshot", action="store_true")
     args = parser.parse_args()
 
-    print("[yuce] Initial live sync from Titan007 (球探體育) & HKJC (香港馬會)...", flush=True)
+    print("[yuce] Initial live sync from Xinqiu/Titan007 (新球體育) & HKJC (香港馬會)...", flush=True)
     t0 = time.time()
     ov = engine.sync_all_matches()
     print(
@@ -210,11 +254,14 @@ def main() -> None:
         print(f"[yuce] Snapshot exported to {out_file}", flush=True)
         return
 
-    poller = threading.Thread(target=background_poller, args=(8,), daemon=True)
-    poller.start()
+    delta_poller = threading.Thread(target=fast_1s_delta_poller, daemon=True)
+    delta_poller.start()
+
+    full_poller = threading.Thread(target=background_poller, args=(30,), daemon=True)
+    full_poller.start()
 
     httpd = ThreadingHTTPServer((args.host, args.port), YuceRequestHandler)
-    print(f"[yuce] Live server listening on http://{args.host}:{args.port}", flush=True)
+    print(f"[yuce] Live 1s-delta server listening on http://{args.host}:{args.port}", flush=True)
     httpd.serve_forever()
 
 

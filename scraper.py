@@ -41,6 +41,10 @@ BOOKMAKER_XML_MAP = {
     "sbo": (31, "利記 SBOBET"),
     "ladbrokes": (4, "立博 Ladbrokes"),
     "easybets": (12, "易勝博 Easybets"),
+    "vcbet": (14, "韋德 VCbet"),
+    "tenbet": (22, "10BET"),
+    "yinghe": (35, "盈禾 Yinghe"),
+    "eighteenbet": (42, "18Bet"),
 }
 
 FOCUS_LEAGUE_KEYWORDS = (
@@ -924,44 +928,72 @@ class Titan007Engine:
     # ------------------------------------------------------------------
     def _fetch_1x2_full_history(self, mid: str) -> Dict[str, Any]:
         result: Dict[str, Any] = {"bookmakers": [], "histories": {}}
-        target_cids = {
-            "432": ("hkjc", "香港馬會 HKJC"),
-            "80": ("macauslot", "澳彩 Macauslot"),
-            "281": ("bet365", "Bet365"),
-            "115": ("williamhill", "威廉希爾 William Hill"),
-            "82": ("ladbrokes", "立博 Ladbrokes"),
-            "90": ("easybets", "易勝博 Easybets"),
-            "81": ("vcbet", "韋德 VCbet"),
-            "16": ("10bet", "10BET"),
-            "1129": ("jingcai", "競彩官方"),
+        priority_cids = {
+            "432": ("hkjc", "香港馬會 HKJC", 0),
+            "80": ("macauslot", "澳彩 Macauslot", 1),
+            "281": ("bet365", "Bet365", 2),
+            "545": ("crown_eu", "皇冠 Crown", 3),
+            "177": ("pinnacle", "平博 Pinnacle", 4),
+            "115": ("williamhill", "威廉希爾 William Hill", 5),
+            "82": ("ladbrokes", "立博 Ladbrokes", 6),
+            "90": ("easybets", "易勝博 Easybets", 7),
+            "81": ("vcbet", "韋德 VCbet", 8),
+            "16": ("10bet", "10BET", 9),
+            "104": ("interwetten", "Interwetten", 10),
+            "474": ("sbobet_eu", "利記 SBOBET", 11),
+            "1129": ("jingcai", "競彩官方", 12),
         }
         try:
-            raw = _http_get(f"https://1x2d.titan007.com/{mid}.js", timeout=8.0)
+            raw = _http_get(f"https://1x2d.titan007.com/{mid}.js", timeout=8.5)
             txt = raw.decode("utf-8", errors="ignore")
 
             odds_id_to_key: Dict[str, str] = {}
+            parsed_books: List[Tuple[int, Dict[str, Any]]] = []
+            seen_keys = set()
+
             for item in re.findall(r'"(\d+\|\d+\|[^"]+)"', txt):
                 f = item.split("|")
                 if len(f) < 20:
                     continue
                 cid = f[0]
-                if cid not in target_cids:
-                    continue
-                bkey, blabel = target_cids[cid]
                 oid = f[1]
+                en_name = f[2].strip()
+                cn_name = f[21].strip() if len(f) > 21 else ""
+
+                if cid in priority_cids:
+                    bkey, blabel, prio = priority_cids[cid]
+                elif "HK Jockey" in en_name:
+                    bkey, blabel, prio = "hkjc", "香港馬會 HKJC", 0
+                else:
+                    bkey = f"bk_{cid}"
+                    clean_cn = cn_name.replace("*", "").split("(")[0].strip()
+                    blabel = f"{en_name}" if en_name else (clean_cn or f"外圍 #{cid}")
+                    prio = 50
+
+                if bkey in seen_keys:
+                    continue
+                seen_keys.add(bkey)
                 odds_id_to_key[oid] = bkey
-                result["bookmakers"].append(
-                    {
-                        "key": bkey,
-                        "cid": cid,
-                        "odds_id": oid,
-                        "name": blabel,
-                        "open": [_safe_float(f[3]), _safe_float(f[4]), _safe_float(f[5])],
-                        "live": [_safe_float(f[10]) or _safe_float(f[3]), _safe_float(f[11]) or _safe_float(f[4]), _safe_float(f[12]) or _safe_float(f[5])],
-                        "probs": [_safe_float(f[13]), _safe_float(f[14]), _safe_float(f[15])],
-                        "return_rate": _safe_float(f[16]),
-                        "kelly": [_safe_float(f[17]), _safe_float(f[18]), _safe_float(f[19])],
-                    }
+
+                parsed_books.append(
+                    (
+                        prio,
+                        {
+                            "key": bkey,
+                            "cid": cid,
+                            "odds_id": oid,
+                            "name": blabel,
+                            "open": [_safe_float(f[3]), _safe_float(f[4]), _safe_float(f[5])],
+                            "live": [
+                                _safe_float(f[10]) or _safe_float(f[3]),
+                                _safe_float(f[11]) or _safe_float(f[4]),
+                                _safe_float(f[12]) or _safe_float(f[5]),
+                            ],
+                            "probs": [_safe_float(f[13]), _safe_float(f[14]), _safe_float(f[15])],
+                            "return_rate": _safe_float(f[16]),
+                            "kelly": [_safe_float(f[17]), _safe_float(f[18]), _safe_float(f[19])],
+                        },
+                    )
                 )
 
             m_det = re.search(r"var\s+gameDetail\s*=\s*Array\((.*?)\);\s*(?:var|$)", txt, re.S)
@@ -981,6 +1013,7 @@ class Titan007Engine:
                             if h and d and a:
                                 ticks.append(
                                     {
+                                        "seq": idx + 1,
                                         "time": ef[3].strip(),
                                         "home": h,
                                         "draw": d,
@@ -990,6 +1023,10 @@ class Titan007Engine:
                                 )
                     if ticks:
                         result["histories"][bkey] = ticks
+
+            # Sort: HKJC first, major outer books next, then other outer books with most ticks first
+            parsed_books.sort(key=lambda pair: (pair[0], -len(result["histories"].get(pair[1]["key"], []))))
+            result["bookmakers"] = [b for _, b in parsed_books]
         except Exception:
             pass
         return result
@@ -1351,7 +1388,328 @@ class Titan007Engine:
         return det
 
     # ------------------------------------------------------------------
-    # 5. SSE LIVE STREAM SUBSCRIPTION HELPERS
+    # 5. XINQIU SPORTS (新球體育) FULL ODDS & PER-COMPANY 詳細變化 SCRAPER
+    # ------------------------------------------------------------------
+    XINQIU_COMPANY_NAMES = {
+        48: "香港馬會 HKJC",
+        1: "澳彩 Macauslot",
+        3: "皇冠 Crown",
+        8: "Bet365",
+        12: "易勝博 Easybet",
+        14: "韋德 VCbet",
+        17: "明陞 Mansion88",
+        24: "12BET",
+        31: "利記 SBOBET",
+        35: "盈禾 Yinghe",
+        42: "18Bet",
+        47: "平博 Pinnacle",
+        9: "威廉希爾 WillHill",
+        19: "Interwetten",
+        50: "1xBet",
+        22: "10BET",
+    }
+
+    @staticmethod
+    def _fmt_xinqiu_time(ts_str: Any) -> str:
+        try:
+            ts = int(float(ts_str))
+            tz_hk = datetime.timezone(datetime.timedelta(hours=8))
+            dt = datetime.datetime.fromtimestamp(ts, tz=tz_hk)
+            return dt.strftime("%m-%d %H:%M")
+        except Exception:
+            return str(ts_str or "")
+
+    def fetch_xinqiu_detail(self, mid: str, oddskind: int, oddsid: str, is_half: int = 0) -> List[Dict[str, Any]]:
+        """Fetch complete 早/即/滾 tick-by-tick 詳細變化 for a specific Xinqiu oddsId."""
+        url = (
+            f"https://m.titan007.com/HandicapDataInterface.ashx"
+            f"?scheid={mid}&type=2&oddskind={oddskind}&oddsid={oddsid}&isHalf={is_half}"
+        )
+        hdrs = {
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+            "Referer": f"https://m.titan007.com/asian/{mid}.htm",
+        }
+        try:
+            raw = _http_get(url, timeout=6.5, extra_headers=hdrs)
+            data = json.loads(raw.decode("utf-8", errors="ignore"))
+            raw_list = data.get("details") or []
+            kind_map = {"EARLY": "早", "REAL": "即", "RUN": "滾"}
+            # Xinqiu returns newest -> oldest; compute chronological seq & step deltas
+            chrono = list(reversed(raw_list))
+            out = []
+            for idx, item in enumerate(chrono):
+                h = _safe_float(item.get("homeOdds"))
+                d = _safe_float(item.get("drawOdds"))
+                a = _safe_float(item.get("awayOdds"))
+                k_raw = str(item.get("kind") or "REAL").upper()
+                stage = kind_map.get(k_raw, "即")
+                if idx == 0 and stage == "即":
+                    stage = "初"
+                out.append(
+                    {
+                        "seq": idx + 1,
+                        "time": self._fmt_xinqiu_time(item.get("modifyTime")),
+                        "stage": stage,
+                        "home": h,
+                        "line": d,
+                        "line_cn": format_handicap_cn(d) if oddskind == 0 else (format_ou_cn(d) if oddskind == 1 else (f"{d:g}" if d is not None else "—")),
+                        "away": a,
+                    }
+                )
+            return out
+        except Exception:
+            return []
+
+    def fetch_xinqiu_companies(self, mid: str, oddskind: int = 0, is_half: int = 0) -> Dict[str, Any]:
+        """Fetch all Xinqiu Sports companies for a match (oddskind: 0=讓球, 1=總進球, 2=角球讓球, 3=角球大小)."""
+        url = (
+            f"https://m.titan007.com/HandicapDataInterface.ashx"
+            f"?scheid={mid}&type=1&oddskind={oddskind}&isHalf={is_half}"
+        )
+        hdrs = {
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+            "Referer": f"https://m.titan007.com/asian/{mid}.htm",
+        }
+        companies: List[Dict[str, Any]] = []
+        try:
+            raw = _http_get(url, timeout=6.5, extra_headers=hdrs)
+            data = json.loads(raw.decode("utf-8", errors="ignore"))
+            for c in data.get("companies") or []:
+                cid = _safe_int(c.get("companyId"), 0)
+                name = self.XINQIU_COMPANY_NAMES.get(cid) or c.get("nameEn") or c.get("nameCn") or f"莊家 #{cid}"
+                lines = []
+                for ln in c.get("details") or []:
+                    lines.append(
+                        {
+                            "odds_id": str(ln.get("oddsId") or ""),
+                            "num": _safe_int(ln.get("num"), 1),
+                            "open_home": _safe_float(ln.get("firstHomeOdds")),
+                            "open_line": _safe_float(ln.get("firstDrawOdds")),
+                            "open_away": _safe_float(ln.get("firstAwayOdds")),
+                            "live_home": _safe_float(ln.get("homeOdds")),
+                            "live_line": _safe_float(ln.get("drawOdds")),
+                            "live_away": _safe_float(ln.get("awayOdds")),
+                            "updated": self._fmt_xinqiu_time(ln.get("modifyTime")),
+                        }
+                    )
+                if lines:
+                    companies.append(
+                        {
+                            "company_id": cid,
+                            "name": name,
+                            "is_hkjc": cid == 48,
+                            "main_odds_id": lines[0]["odds_id"],
+                            "lines": lines,
+                        }
+                    )
+            # Pin HKJC (48) first, then Crown (3), Macauslot (1), Bet365 (8), Pinnacle (47), then others
+            order_rank = {48: 0, 3: 1, 1: 2, 8: 3, 47: 4, 31: 5, 12: 6, 14: 7, 17: 8, 24: 9, 35: 10, 42: 11}
+            companies.sort(key=lambda x: (order_rank.get(x["company_id"], 50), x["company_id"]))
+        except Exception:
+            pass
+
+        all_details: Dict[str, List[Dict[str, Any]]] = {}
+        default_ticks: List[Dict[str, Any]] = []
+        default_odds_id = ""
+        if companies:
+            default_odds_id = companies[0]["main_odds_id"]
+            oids = [c["main_odds_id"] for c in companies if c.get("main_odds_id")]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+                futs = {
+                    pool.submit(self.fetch_xinqiu_detail, mid, oddskind, oid, is_half): oid
+                    for oid in oids
+                }
+                for fut, oid in futs.items():
+                    try:
+                        all_details[oid] = fut.result()
+                    except Exception:
+                        all_details[oid] = []
+            default_ticks = all_details.get(default_odds_id, [])
+
+        return {
+            "match_id": mid,
+            "oddskind": oddskind,
+            "is_half": is_half,
+            "companies": companies,
+            "default_odds_id": default_odds_id,
+            "default_ticks": default_ticks,
+            "all_details": all_details,
+            "fetched_at": self._hkt_now().strftime("%H:%M:%S"),
+        }
+
+    # ------------------------------------------------------------------
+    # 6. 1-SECOND ZERO-LATENCY REAL-TIME DELTA POLLER (ch_sbOdds + change2_ut + ch_sbCorner)
+    # ------------------------------------------------------------------
+    def poll_fast_1s_deltas(self) -> Optional[Dict[str, Any]]:
+        """Ultra-fast (~150ms) 1-second delta poll against Titan007/Xinqiu incremental feeds."""
+        if not self.matches:
+            return None
+        ts_ms = int(time.time() * 1000)
+        now_hk = self._hkt_now()
+        time_lbl = now_hk.strftime("%H:%M:%S")
+        patches: Dict[str, Dict[str, Any]] = {}
+        flashes: List[Dict[str, Any]] = []
+        ticks_to_db: List[Tuple[Any, ...]] = []
+
+        def fetch_quiet(url: str) -> str:
+            try:
+                return _http_get(url, timeout=2.2).decode("utf-8", errors="ignore")
+            except Exception:
+                return ""
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            f_odds = pool.submit(fetch_quiet, f"https://live.titan007.com/vbsxml/ch_sbOdds.xml?r=007{ts_ms}")
+            f_live = pool.submit(fetch_quiet, f"https://live.titan007.com/vbsxml/change2_ut.xml?r=007{ts_ms}")
+            f_corn = pool.submit(fetch_quiet, f"https://live.titan007.com/vbsxml/ch_sbCorner.xml?r=007{ts_ms}")
+            odds_xml, live_xml, corn_xml = f_odds.result(), f_live.result(), f_corn.result()
+
+        with self._state_lock:
+            # 1) Live score / status / cards / corners delta (change2_ut.xml)
+            if live_xml and "<h>" in live_xml:
+                for seg in re.findall(r"<h>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</h>", live_xml):
+                    d = seg.split("^")
+                    if len(d) < 15:
+                        continue
+                    mid = d[0].strip()
+                    m = self.matches.get(mid)
+                    if not m:
+                        continue
+                    st_code = _safe_int(d[1], m["status"]["code"])
+                    hs = _safe_int(d[2], m["home_score"] or 0)
+                    as_ = _safe_int(d[3], m["away_score"] or 0)
+                    hr = _safe_int(d[6], m["home_red"])
+                    ar = _safe_int(d[7], m["away_red"])
+                    hy = _safe_int(d[12], m["home_yellow"]) if len(d) > 12 else m["home_yellow"]
+                    ay = _safe_int(d[13], m["away_yellow"]) if len(d) > 13 else m["away_yellow"]
+                    hc = _safe_int(d[16], m["home_corner"] or 0) if len(d) > 16 and d[16] != "" else m["home_corner"]
+                    ac = _safe_int(d[17], m["away_corner"] or 0) if len(d) > 17 and d[17] != "" else m["away_corner"]
+                    ts_field = d[9].strip() if len(d) > 9 else ""
+                    new_st = self._compute_status_info(st_code, ts_field, m["kickoff"])
+
+                    changed = (
+                        hs != m["home_score"]
+                        or as_ != m["away_score"]
+                        or st_code != m["status"]["code"]
+                        or hr != m["home_red"]
+                        or ar != m["away_red"]
+                        or hc != m["home_corner"]
+                        or ac != m["away_corner"]
+                        or new_st["minute"] != m["status"]["minute"]
+                    )
+                    if changed:
+                        m["status"] = new_st
+                        m["home_score"] = hs if st_code != 0 else None
+                        m["away_score"] = as_ if st_code != 0 else None
+                        m["home_red"], m["away_red"] = hr, ar
+                        m["home_yellow"], m["away_yellow"] = hy, ay
+                        m["home_corner"], m["away_corner"] = hc, ac
+                        patches[mid] = m
+
+            # 2) Live Asian Handicap / 1X2 / O-U water delta (ch_sbOdds.xml)
+            if odds_xml and "<h>" in odds_xml:
+                # <a> = Asian Handicap full, <o> = 1X2 full, <d> = O/U full (first occurrence of each tag)
+                m_ah = re.search(r"<a>(.*?)</a>", odds_xml)
+                if m_ah:
+                    for htxt in re.findall(r"<h>([^<]+)</h>", m_ah.group(1)):
+                        f = htxt.split(",")
+                        if len(f) < 4:
+                            continue
+                        mid = f[0].strip()
+                        m = self.matches.get(mid)
+                        if not m:
+                            continue
+                        ln, hw, aw = _safe_float(f[1]), _safe_float(f[2]), _safe_float(f[3])
+                        ah = m["odds"]["ah"]
+                        is_live_m = m["status"]["group"] == "live"
+                        old_hw = ah["run_home"] if (is_live_m and ah["run_home"]) else ah["live_home"]
+                        if hw is not None and (hw != old_hw or ln != ah["live_line"]):
+                            if is_live_m:
+                                ah["run_line"], ah["run_home"], ah["run_away"] = ln, hw, aw
+                                ah["run_line_cn"] = format_handicap_cn(ln)
+                            else:
+                                ah["live_line"], ah["live_home"], ah["live_away"] = ln, hw, aw
+                                ah["live_line_cn"] = format_handicap_cn(ln)
+                            m["prediction"] = compute_prediction(m, self._detail_cache[mid][1] if mid in self._detail_cache else None)
+                            patches[mid] = m
+                            ticks_to_db.append((mid, ts_ms, time_lbl, "ah", "crown", hw, ln, aw, "滾球" if is_live_m else "即時"))
+                            if old_hw is not None and hw != old_hw:
+                                flashes.append({
+                                    "match_id": mid,
+                                    "time": time_lbl,
+                                    "match": f"{m['home_hk']} vs {m['away_hk']}",
+                                    "league": m["league_hk"],
+                                    "market": "亞盤主水",
+                                    "old": old_hw,
+                                    "new": hw,
+                                    "dir": "down" if hw < old_hw else "up",
+                                })
+
+                m_ou = re.search(r"<d>(.*?)</d>", odds_xml)
+                if m_ou:
+                    for htxt in re.findall(r"<h>([^<]+)</h>", m_ou.group(1)):
+                        f = htxt.split(",")
+                        if len(f) < 4:
+                            continue
+                        mid = f[0].strip()
+                        m = self.matches.get(mid)
+                        if not m:
+                            continue
+                        ln, ow, uw = _safe_float(f[1]), _safe_float(f[2]), _safe_float(f[3])
+                        ou = m["odds"]["ou"]
+                        is_live_m = m["status"]["group"] == "live"
+                        old_ow = ou["run_over"] if (is_live_m and ou["run_over"]) else ou["live_over"]
+                        if ow is not None and (ow != old_ow or ln != ou["live_line"]):
+                            if is_live_m:
+                                ou["run_line"], ou["run_over"], ou["run_under"] = ln, ow, uw
+                            else:
+                                ou["live_line"], ou["live_over"], ou["live_under"] = ln, ow, uw
+                                ou["live_line_cn"] = format_ou_cn(ln)
+                            m["prediction"] = compute_prediction(m, self._detail_cache[mid][1] if mid in self._detail_cache else None)
+                            patches[mid] = m
+                            ticks_to_db.append((mid, ts_ms, time_lbl, "ou", "crown", ow, ln, uw, "滾球" if is_live_m else "即時"))
+                            if old_ow is not None and ow != old_ow:
+                                flashes.append({
+                                    "match_id": mid,
+                                    "time": time_lbl,
+                                    "match": f"{m['home_hk']} vs {m['away_hk']}",
+                                    "league": m["league_hk"],
+                                    "market": "大球水位",
+                                    "old": old_ow,
+                                    "new": ow,
+                                    "dir": "down" if ow < old_ow else "up",
+                                })
+
+            if patches or flashes:
+                self.last_sync_epoch = time.time()
+                self.last_sync_iso = now_hk.strftime("%Y-%m-%d %H:%M:%S HKT")
+                if flashes:
+                    self.recent_changes = (flashes + self.recent_changes)[:35]
+
+        if ticks_to_db:
+            with self._db_lock:
+                conn = sqlite3.connect(DB_PATH)
+                try:
+                    conn.executemany(
+                        "INSERT INTO odds_ticks (match_id, epoch_ms, time_label, market, bookmaker, v1, line, v2, stage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ticks_to_db,
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+        if patches or flashes:
+            delta_msg = {
+                "type": "delta",
+                "updated_at": self.last_sync_iso,
+                "patches": list(patches.values()),
+                "flashes": flashes,
+            }
+            self._broadcast_sse(delta_msg)
+            return delta_msg
+        return None
+
+    # ------------------------------------------------------------------
+    # 7. SSE LIVE STREAM SUBSCRIPTION HELPERS
     # ------------------------------------------------------------------
     def subscribe_sse(self, queue_obj: Any) -> None:
         with self._state_lock:

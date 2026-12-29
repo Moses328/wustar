@@ -123,6 +123,37 @@
     <div class="player-card-sheet liquid-glass" id="player-popover-card"></div>
   </div>
 
+  <!-- Searchable League Picker Sheet (聯賽列表與搜尋) -->
+  <div class="player-modal-backdrop" id="league-picker-backdrop" hidden>
+    <div class="league-sheet liquid-glass" id="league-picker-sheet" role="dialog" aria-modal="true" aria-label="選擇或搜尋聯賽">
+      <div class="league-sheet-hdr">
+        <div>
+          <div class="league-sheet-title">選擇聯賽</div>
+          <div class="league-sheet-sub tabular" id="league-sheet-summary">共 0 個聯賽</div>
+        </div>
+        <button type="button" class="icon-pill-btn" id="btn-close-league-sheet" style="height:30px;padding:0 11px">✕</button>
+      </div>
+      <div class="league-search-row">
+        <div class="search-capsule" style="flex:1">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input
+            type="search"
+            id="league-search-input"
+            class="search-input"
+            style="width:100%"
+            placeholder="輸入聯賽名稱搜尋（如：英超、英冠、澳超、葡超）…"
+            aria-label="搜尋聯賽名稱"
+          />
+        </div>
+        <button type="button" class="filter-chip hkjc-chip" id="btn-league-hkjc-only">只看馬會聯賽</button>
+      </div>
+      <div class="league-grid tabular" id="league-picker-grid"></div>
+    </div>
+  </div>
+
   <script src="live_snapshot.js"></script>
   <script src="app.js"></script>
 </body>
