@@ -7,8 +7,8 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "2.2.1";
-  const APP_BUILD = "20261230.2";
+  const APP_VERSION = "2.2.2";
+  const APP_BUILD = "20261230.3";
 
   function useHkjcNaming() {
     return state.mode === "hkjc" || (state.mode === "elite" && state.eliteSub === "hkjc_only");
@@ -1725,7 +1725,7 @@
 
   function renderTabPanlu(m, det) {
     if (!det || !det.panlu) {
-      return `<div class="surface-tile" style="color:var(--text-tertiary)">正在從球探體育爬取雙方近10場戰績與盤路走勢…</div>`;
+      return `<div class="surface-tile" style="color:var(--text-tertiary)">此場賽事暫無公佈戰績與盤路資料（可點擊右上角「更新快照」重新同步）。</div>`;
     }
     const pl = det.panlu;
     const hs = pl.home_summary || {};
@@ -1766,7 +1766,7 @@
   // --- TAB 4: SCRAPED 2D TACTICAL PITCH LINEUP, MARKET VALUE & INJURIES ---
   function renderTabLineup(m, det) {
     if (!det || !det.lineup) {
-      return `<div class="surface-tile" style="color:var(--text-tertiary)">正在從球探體育爬取首發/預計陣容、球員身價與傷停名單…</div>`;
+      return `<div class="surface-tile" style="color:var(--text-tertiary)">此場賽事暫未公佈首發陣容與傷停名單（可點擊右上角「更新快照」重新同步）。</div>`;
     }
     const lu = det.lineup;
     const inj = det.injuries || { home: [], away: [] };

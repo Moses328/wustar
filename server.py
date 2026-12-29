@@ -25,45 +25,88 @@ ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 engine = Titan007Engine()
 
 
-def export_static_snapshot(max_details: int = 14) -> str:
-    """Export real scraped overview + top match deep details into live_snapshot.js."""
+TOP_EU_KEYS = {
+    "hkjc", "crown", "macauslot", "bet365", "pinnacle", "sbobet",
+    "easybets", "vcbet", "m88", "12bet", "williamhill", "ladbrokes",
+    "interwetten", "bwin", "18bet", "1xbet", "betfair", "unibet",
+}
+
+
+def _compact_detail_for_snapshot(det: dict) -> dict:
+    """Keep full panlu/lineup/injuries/tech_stats while trimming 200+ obscure EU bookmakers."""
+    out = {k: v for k, v in det.items() if k != "match"}
+    eu = out.get("eu_detail")
+    if isinstance(eu, dict):
+        books = eu.get("bookmakers") or []
+        kept_books = [b for b in books if b.get("key") in TOP_EU_KEYS]
+        if len(kept_books) < 12:
+            seen = {b.get("key") for b in kept_books}
+            for b in books:
+                if b.get("key") not in seen:
+                    kept_books.append(b)
+                    seen.add(b.get("key"))
+                if len(kept_books) >= 14:
+                    break
+        kept_keys = {b.get("key") for b in kept_books}
+        hists = eu.get("histories") or {}
+        kept_hists = {}
+        for k, arr in hists.items():
+            if k in kept_keys and isinstance(arr, list):
+                kept_hists[k] = arr[-40:] if len(arr) > 40 else arr
+        out["eu_detail"] = {"bookmakers": kept_books, "histories": kept_hists}
+    return out
+
+
+def export_static_snapshot(max_details: int = 160, max_xinqiu: int = 14) -> str:
+    """Export real scraped overview + compact deep details for ALL matches into live_snapshot.js."""
     if not engine.matches:
         engine.sync_all_matches()
 
     overview = engine.get_overview_payload()
     matches = overview.get("matches", [])
 
-    # Pick top HKJC upcoming/live matches + top outer matches to pre-bundle full deep details
-    hkjc_candidates = [
-        m["id"]
-        for m in matches
-        if m.get("is_hkjc") and m["status"]["group"] in ("live", "upcoming")
-    ]
-    other_candidates = [
-        m["id"]
-        for m in matches
-        if not m.get("is_hkjc") and m["status"]["group"] in ("live", "upcoming")
-    ]
-    target_ids = (hkjc_candidates[:10] + other_candidates[:4])[:max_details]
-    if "3008439" in engine.matches and "3008439" not in target_ids:
-        target_ids.insert(0, "3008439")
+    # Order priority: HKJC live/upcoming -> outer live/upcoming -> HKJC finished -> outer finished
+    def _prio(m: dict) -> tuple:
+        grp = m.get("status", {}).get("group", "upcoming")
+        grp_rank = 0 if grp == "live" else (1 if grp == "upcoming" else 2)
+        return (grp_rank, 0 if m.get("is_hkjc") else 1)
+
+    ordered = sorted(matches, key=_prio)
+    target_ids = [m["id"] for m in ordered][:max_details]
+
+    prev_details = {}
+    out_path = os.path.join(ROOT_DIR, "live_snapshot.js")
+    if os.path.isfile(out_path):
+        try:
+            raw_prev = open(out_path, encoding="utf-8").read()
+            prev_snap = json.loads(raw_prev.split("=", 1)[1].strip().rstrip(";"))
+            prev_details = prev_snap.get("details") or {}
+        except Exception:
+            pass
 
     details_map = {}
     xinqiu_map = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         futs = {pool.submit(engine.get_match_detail, mid): mid for mid in target_ids}
         for fut, mid in futs.items():
             try:
                 det = fut.result()
                 if det:
-                    details_map[mid] = det
+                    comp = _compact_detail_for_snapshot(det)
+                    old_d = prev_details.get(mid) or {}
+                    if not (comp.get("panlu") or {}).get("home_recent") and (old_d.get("panlu") or {}).get("home_recent"):
+                        comp["panlu"] = old_d["panlu"]
+                    if not (comp.get("lineup") or {}).get("home_rows") and (old_d.get("lineup") or {}).get("home_rows"):
+                        comp["lineup"] = old_d["lineup"]
+                    details_map[mid] = comp
             except Exception:
-                pass
+                if mid in prev_details:
+                    details_map[mid] = prev_details[mid]
 
-    # Pre-bundle Xinqiu Sports (新球體育) full companies + default 詳細變化 for top 8 matches
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+    # Pre-bundle Xinqiu Sports (新球體育) full companies + 詳細變化 for top live/upcoming/HKJC matches
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         xq_futs = {}
-        for mid in target_ids[:8]:
+        for mid in target_ids[:max_xinqiu]:
             xq_futs[pool.submit(engine.fetch_xinqiu_companies, mid, 0, 0)] = (mid, "0_0")
             xq_futs[pool.submit(engine.fetch_xinqiu_companies, mid, 1, 0)] = (mid, "1_0")
         for fut, (mid, key) in xq_futs.items():
@@ -77,7 +120,6 @@ def export_static_snapshot(max_details: int = 14) -> str:
     # Refresh overview so enriched predictions are reflected
     overview = engine.get_overview_payload()
     snap = {"overview": overview, "details": details_map, "xinqiu": xinqiu_map}
-    out_path = os.path.join(ROOT_DIR, "live_snapshot.js")
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("window.__YUCE_SNAPSHOT__ = ")
         json.dump(snap, f, ensure_ascii=False, separators=(",", ":"))
