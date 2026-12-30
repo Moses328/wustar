@@ -252,14 +252,16 @@ class ApiFootballProvider:
                                     # API-Football expresses Home -0.5 / Away +0.5; canonical home line is -line for away
                                     canon = line if side == "home" else -line
                                     ah_pairs.setdefault(canon, {})[side] = odd
-                            # Pick main line closest to balanced water (odd ~ 1.90 decimal => ~0.90 HK)
+                            # Pick true main line closest to balanced ~1.90 decimal odds (0.90 HK water)
                             best_line = None
-                            best_diff = 999.0
+                            best_score = 999.0
                             for ln, mp in ah_pairs.items():
                                 if "home" in mp and "away" in mp:
-                                    diff = abs(mp["home"] - mp["away"])
-                                    if diff < best_diff:
-                                        best_diff = diff
+                                    if mp["home"] < 1.35 or mp["away"] < 1.35:
+                                        continue
+                                    score = abs(mp["home"] - 1.90) + abs(mp["away"] - 1.90)
+                                    if score < best_score:
+                                        best_score = score
                                         best_line = (ln, round(max(0.01, mp["home"] - 1.0), 2), round(max(0.01, mp["away"] - 1.0), 2))
                             if best_line:
                                 b_rec["ah"] = best_line
@@ -271,12 +273,14 @@ class ApiFootballProvider:
                                 if side and line is not None and odd:
                                     ou_pairs.setdefault(line, {})[side] = odd
                             best_ou = None
-                            best_diff = 999.0
+                            best_score = 999.0
                             for ln, mp in ou_pairs.items():
                                 if "over" in mp and "under" in mp:
-                                    diff = abs(mp["over"] - mp["under"])
-                                    if diff < best_diff:
-                                        best_diff = diff
+                                    if mp["over"] < 1.35 or mp["under"] < 1.35:
+                                        continue
+                                    score = abs(mp["over"] - 1.90) + abs(mp["under"] - 1.90)
+                                    if score < best_score:
+                                        best_score = score
                                         best_ou = (ln, round(max(0.01, mp["over"] - 1.0), 2), round(max(0.01, mp["under"] - 1.0), 2))
                             if best_ou:
                                 b_rec["ou"] = best_ou
@@ -491,12 +495,26 @@ class ApiFootballProvider:
         max_detail_matches: int = 12,
     ) -> Tuple[str, Dict[str, Any]]:
         now_hk = datetime.datetime.now(HK_TZ)
-        date_ymd = now_hk.strftime("%Y-%m-%d")
+        today_ymd = now_hk.strftime("%Y-%m-%d")
+        tmrw_hk = now_hk + datetime.timedelta(days=1)
+        tmrw_ymd = tmrw_hk.strftime("%Y-%m-%d")
         date_label = f"{now_hk.month}月{now_hk.day}日"
 
-        fx_payload = self._get("/fixtures", {"date": date_ymd, "timezone": "Asia/Hong_Kong"})
-        fx_list = fx_payload.get("response") or []
-        odds_by_mid = self._fetch_odds_by_date(date_ymd, max_pages=max_odds_pages)
+        # Fetch BOTH today and tomorrow (HKT) so tonight's post-midnight European matches (00:00-08:00 HKT) are included!
+        fx_today = (self._get("/fixtures", {"date": today_ymd, "timezone": "Asia/Hong_Kong"}).get("response") or [])
+        fx_tmrw = (self._get("/fixtures", {"date": tmrw_ymd, "timezone": "Asia/Hong_Kong"}).get("response") or [])
+        seen_fx: set[str] = set()
+        fx_list = []
+        for fx in fx_today + fx_tmrw:
+            fid = str((fx.get("fixture") or {}).get("id") or "")
+            if fid and fid not in seen_fx:
+                seen_fx.add(fid)
+                fx_list.append(fx)
+
+        pages_each = max(2, max_odds_pages // 2)
+        odds_by_mid = self._fetch_odds_by_date(today_ymd, max_pages=pages_each)
+        odds_tmrw = self._fetch_odds_by_date(tmrw_ymd, max_pages=pages_each)
+        odds_by_mid.update(odds_tmrw)
 
         matches: List[Dict[str, Any]] = []
         leagues_map: Dict[str, Dict[str, Any]] = {}
@@ -517,7 +535,12 @@ class ApiFootballProvider:
 
             lg_id = int(lg.get("id") or 0)
             lg_en = str(lg.get("name") or "League")
-            lg_hk, lg_cn, lg_color = LEAGUE_ZH_MAP.get(lg_id, (lg_en, lg_en, "#0ea5e9"))
+            if lg_id in LEAGUE_ZH_MAP:
+                lg_hk, lg_cn, lg_color = LEAGUE_ZH_MAP[lg_id]
+            elif "a-league women" in lg_en.lower():
+                lg_hk, lg_cn, lg_color = ("澳女聯", "澳女联", "#ec4899")
+            else:
+                lg_hk, lg_cn, lg_color = (lg_en, lg_en, "#0ea5e9")
 
             kickoff_dt = None
             raw_date = str(finfo.get("date") or "")
@@ -623,7 +646,7 @@ class ApiFootballProvider:
                 "away_en": away_en,
                 "home_team_id": str(home_t.get("id") or ""),
                 "away_team_id": str(away_t.get("id") or ""),
-                "date_md": kickoff_dt.strftime("%m-%d") if kickoff_dt else date_ymd[5:],
+                "date_md": kickoff_dt.strftime("%m-%d") if kickoff_dt else today_ymd[5:],
                 "year": str(kickoff_dt.year if kickoff_dt else now_hk.year),
                 "kickoff": st_info["kickoff_hm"],
                 "kickoff_iso": st_info["kickoff_iso"],

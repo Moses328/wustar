@@ -7,8 +7,8 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "2.3.0";
-  const APP_BUILD = "20261230.5";
+  const APP_VERSION = "2.3.1";
+  const APP_BUILD = "20261230.6";
 
   function useHkjcNaming() {
     return state.mode === "hkjc" || (state.mode === "elite" && state.eliteSub === "hkjc_only");
@@ -311,7 +311,10 @@
     const elHkjc = document.getElementById("cnt-mode-hkjc");
     const elElite = document.getElementById("cnt-mode-elite");
     if (elOuter) elOuter.textContent = c.total_outer || 0;
-    if (elHkjc) elHkjc.textContent = c.hkjc_total || 0;
+    const activeHkjcCnt = (data.matches || []).filter(
+      (m) => m.is_hkjc && m.status.group !== "finished"
+    ).length;
+    if (elHkjc) elHkjc.textContent = activeHkjcCnt;
     const eliteCnt = (data.matches || []).filter(
       (m) => m.status.group !== "finished" && (m.prediction?.confidence || 0) >= 72
     ).length;
@@ -542,6 +545,11 @@
 
       if (state.mode === "hkjc") {
         if (!m.is_hkjc) return false;
+        if (state.hkjcSub === "finished") {
+          return m.status.group === "finished";
+        }
+        // 馬會專區預設只顯示未開賽及即場滾球，不顯示已完場賽果
+        if (m.status.group === "finished") return false;
         if (state.hkjcSub !== "all" && !(m.hkjc_tags || []).includes(state.hkjcSub)) {
           return false;
         }
@@ -601,13 +609,17 @@
     const leagueBtn = buildLeaguePickerButtonHtml();
 
     if (state.mode === "hkjc") {
+      const allMs = state.overview.matches || [];
+      const activeHkjc = allMs.filter((m) => m.is_hkjc && m.status.group !== "finished");
+      const finHkjc = allMs.filter((m) => m.is_hkjc && m.status.group === "finished");
       const hkjcTabs = [
-        { id: "all", label: "全部馬會賽事", cnt: c.hkjc_total || 0 },
-        { id: "focus", label: "一級焦點聯賽", cnt: c.hkjc_focus || 0 },
-        { id: "elite", label: "AI 高信心重心", cnt: c.hkjc_elite || 0 },
-        { id: "sharp", label: "初→即水位異動", cnt: c.hkjc_sharp || 0 },
-        { id: "goals", label: "入球大細精選", cnt: c.hkjc_goals || 0 },
-        { id: "live_soon", label: "即場滾球 / 臨場", cnt: c.hkjc_live_soon || 0 },
+        { id: "all", label: "全部馬會未開/滾球", cnt: activeHkjc.length },
+        { id: "focus", label: "一級焦點聯賽", cnt: activeHkjc.filter((m) => (m.hkjc_tags || []).includes("focus")).length },
+        { id: "elite", label: "AI 高信心重心", cnt: activeHkjc.filter((m) => (m.hkjc_tags || []).includes("elite") || (m.prediction?.confidence || 0) >= 72).length },
+        { id: "sharp", label: "初→即水位異動", cnt: activeHkjc.filter((m) => (m.hkjc_tags || []).includes("sharp")).length },
+        { id: "goals", label: "入球大細精選", cnt: activeHkjc.filter((m) => (m.hkjc_tags || []).includes("goals")).length },
+        { id: "live_soon", label: "即場滾球 / 臨場", cnt: activeHkjc.filter((m) => (m.hkjc_tags || []).includes("live_soon") || m.status.group === "live").length },
+        { id: "finished", label: "已完場賽果", cnt: finHkjc.length },
       ];
       wrap.innerHTML =
         leagueBtn +
