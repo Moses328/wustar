@@ -475,7 +475,146 @@ class Titan007Engine:
                     "bf_ou_hint": _safe_float(cols[46]) if len(cols) > 46 else None,
                 }
             )
+
+        # Titan007 bfdata_ut.js rolls over at 11:00 HKT; merge today's HKT schedule from m.titan007.com/schedule.htm
+        # so early-morning snapshots already include all of today's upcoming matches (e.g. 12-30 13:50).
+        today_hkt = self._hkt_now()
+        today_ymd = today_hkt.strftime("%Y-%m-%d")
+        today_label = f"{today_hkt.month}月{today_hkt.day}日"
+        seen_ids = {m["id"] for m in parsed}
+        extra = self._fetch_mobile_schedule_for_date(today_ymd)
+        added_today = 0
+        for item in extra:
+            if item["id"] not in seen_ids:
+                parsed.append(item)
+                seen_ids.add(item["id"])
+                added_today += 1
+        if added_today > 0 and date_label != today_label:
+            date_label = today_label
+
         return date_label, parsed, normalized_records
+
+    def _fetch_mobile_schedule_for_date(self, date_ymd: str) -> List[Dict[str, Any]]:
+        """Fetch full calendar-day schedule (leagues + matches) from m.titan007.com/schedule.htm."""
+        out: List[Dict[str, Any]] = []
+        try:
+            url = f"https://m.titan007.com/schedule.htm?date={date_ymd}"
+            txt = self.fetcher.get_text(
+                url,
+                extra_headers={
+                    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                    "Referer": "https://m.titan007.com/",
+                },
+                timeout=8.5,
+            )
+            m_sc = re.search(r'var\s+sclassDataStr\s*=\s*"([^"]*)"', txt)
+            m_sd = re.search(r'var\s+scheduleDataStr\s*=\s*"([^"]*)"', txt)
+            if not m_sd:
+                return out
+
+            league_map: Dict[str, Tuple[str, str]] = {}
+            if m_sc:
+                for seg in m_sc.group(1).split("!"):
+                    sc = seg.split("^")
+                    if len(sc) >= 5 and sc[1].strip():
+                        league_map[sc[1].strip()] = (sc[0].strip(), sc[4].strip() or "#0ea5e9")
+
+            tz_hk = datetime.timezone(datetime.timedelta(hours=8))
+            for seg in m_sd.group(1).split("!"):
+                c = seg.split("^")
+                if len(c) < 15:
+                    continue
+                mid = c[0].strip()
+                if not mid.isdigit() or mid == "0":
+                    continue
+                lg_id = c[1].strip()
+                lg_cn, lg_color = league_map.get(lg_id, ("外圍聯賽", "#0ea5e9"))
+                lg_hk = self.to_hk(lg_cn) or lg_cn
+
+                status_code = _safe_int(c[2], 0)
+                dt_raw = c[3].strip()  # YYYYMMDDHHMMSS
+                kickoff_hm = ""
+                kickoff_iso = ""
+                kickoff_epoch = 0
+                date_md = date_ymd[5:]
+                year_str = date_ymd[:4]
+                if len(dt_raw) >= 12 and dt_raw[:12].isdigit():
+                    try:
+                        yr = int(dt_raw[0:4])
+                        mo = int(dt_raw[4:6])
+                        dy = int(dt_raw[6:8])
+                        hh = int(dt_raw[8:10])
+                        mm = int(dt_raw[10:12])
+                        ss = int(dt_raw[12:14]) if len(dt_raw) >= 14 and dt_raw[12:14].isdigit() else 0
+                        dt = datetime.datetime(yr, mo, dy, hh, mm, ss, tzinfo=tz_hk)
+                        kickoff_hm = f"{hh:02d}:{mm:02d}"
+                        kickoff_iso = dt.isoformat()
+                        kickoff_epoch = int(dt.timestamp())
+                        date_md = f"{mo:02d}-{dy:02d}"
+                        year_str = str(yr)
+                    except ValueError:
+                        pass
+
+                home_cn = re.sub(r"<[^>]+>", "", c[5]).strip()
+                away_cn = re.sub(r"<[^>]+>", "", c[6]).strip()
+                if not home_cn or not away_cn:
+                    continue
+                home_hk = self.to_hk(home_cn) or home_cn
+                away_hk = self.to_hk(away_cn) or away_cn
+
+                st_info = {
+                    "code": status_code,
+                    "group": "upcoming" if status_code == 0 else ("finished" if status_code == -1 else ("live" if status_code > 0 else "postponed")),
+                    "label": "未開賽" if status_code == 0 else ("完場" if status_code == -1 else "進行中"),
+                    "minute": "",
+                    "kickoff_hm": kickoff_hm,
+                    "kickoff_iso": kickoff_iso,
+                    "kickoff_epoch": kickoff_epoch,
+                }
+                home_rank = re.sub(r"[^0-9]", "", c[19]) if len(c) > 19 else ""
+                away_rank = re.sub(r"[^0-9]", "", c[20]) if len(c) > 20 else ""
+                bf_ah_hint = _safe_float(c[24]) if len(c) > 24 else None
+                bf_ou_hint = _safe_float(c[27]) if len(c) > 27 else None
+
+                out.append(
+                    {
+                        "id": mid,
+                        "league_color": lg_color,
+                        "league_cn": lg_cn,
+                        "league_hk": lg_hk,
+                        "league_en": "",
+                        "home_cn": home_cn,
+                        "home_hk": home_hk,
+                        "home_en": "",
+                        "away_cn": away_cn,
+                        "away_hk": away_hk,
+                        "away_en": "",
+                        "home_team_id": "",
+                        "away_team_id": "",
+                        "date_md": date_md,
+                        "year": year_str,
+                        "kickoff": kickoff_hm,
+                        "kickoff_iso": kickoff_iso,
+                        "status": st_info,
+                        "home_score": _safe_int(c[7], 0) if status_code not in (0, -10, -11, -14) else None,
+                        "away_score": _safe_int(c[8], 0) if status_code not in (0, -10, -11, -14) else None,
+                        "ht_score": f"{c[9]}-{c[10]}" if (status_code not in (0, -10, -11, -14) and c[9] != "" and c[10] != "") else "",
+                        "home_red": _safe_int(c[11], 0) if len(c) > 11 else 0,
+                        "away_red": _safe_int(c[12], 0) if len(c) > 12 else 0,
+                        "home_yellow": _safe_int(c[13], 0) if len(c) > 13 else 0,
+                        "away_yellow": _safe_int(c[14], 0) if len(c) > 14 else 0,
+                        "home_rank": home_rank,
+                        "away_rank": away_rank,
+                        "home_corner": None,
+                        "away_corner": None,
+                        "has_lineup_flag": False,
+                        "bf_ah_hint": bf_ah_hint,
+                        "bf_ou_hint": bf_ou_hint,
+                    }
+                )
+        except Exception as exc:
+            logger.warning("Failed to fetch mobile schedule for %s: %s", date_ymd, exc)
+        return out
 
     def _fetch_sb_odds(self) -> Dict[str, Dict[str, Any]]:
         out: Dict[str, Dict[str, Any]] = {}

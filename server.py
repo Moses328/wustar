@@ -57,21 +57,23 @@ def _compact_detail_for_snapshot(det: dict) -> dict:
     return out
 
 
-def export_static_snapshot(max_details: int = 160, max_xinqiu: int = 14) -> str:
-    """Export real scraped overview + compact deep details for ALL matches into live_snapshot.js."""
+def export_static_snapshot(max_details: int = 80, max_xinqiu: int = 10) -> str:
+    """Export real scraped overview + compact deep details for live/upcoming & cached matches into live_snapshot.js."""
     if not engine.matches:
         engine.sync_all_matches()
 
     overview = engine.get_overview_payload()
     matches = overview.get("matches", [])
 
-    # Order priority: HKJC live/upcoming -> outer live/upcoming -> HKJC finished -> outer finished
+    # Order priority: live -> upcoming (HKJC + earliest kickoff first) -> finished
     def _prio(m: dict) -> tuple:
-        grp = m.get("status", {}).get("group", "upcoming")
+        st = m.get("status") or {}
+        grp = st.get("group", "upcoming")
         grp_rank = 0 if grp == "live" else (1 if grp == "upcoming" else 2)
-        return (grp_rank, 0 if m.get("is_hkjc") else 1)
+        return (grp_rank, 0 if m.get("is_hkjc") else 1, st.get("kickoff_epoch") or 9999999999)
 
     ordered = sorted(matches, key=_prio)
+    valid_ids = {m["id"] for m in matches}
     target_ids = [m["id"] for m in ordered][:max_details]
 
     prev_details = {}
@@ -80,13 +82,13 @@ def export_static_snapshot(max_details: int = 160, max_xinqiu: int = 14) -> str:
         try:
             raw_prev = open(out_path, encoding="utf-8").read()
             prev_snap = json.loads(raw_prev.split("=", 1)[1].strip().rstrip(";"))
-            prev_details = prev_snap.get("details") or {}
+            prev_details = {k: v for k, v in (prev_snap.get("details") or {}).items() if k in valid_ids}
         except Exception:
             pass
 
-    details_map = {}
+    details_map = dict(prev_details)
     xinqiu_map = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
         futs = {pool.submit(engine.get_match_detail, mid): mid for mid in target_ids}
         for fut, mid in futs.items():
             try:
@@ -104,7 +106,7 @@ def export_static_snapshot(max_details: int = 160, max_xinqiu: int = 14) -> str:
                     details_map[mid] = prev_details[mid]
 
     # Pre-bundle Xinqiu Sports (新球體育) full companies + 詳細變化 for top live/upcoming/HKJC matches
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         xq_futs = {}
         for mid in target_ids[:max_xinqiu]:
             xq_futs[pool.submit(engine.fetch_xinqiu_companies, mid, 0, 0)] = (mid, "0_0")
