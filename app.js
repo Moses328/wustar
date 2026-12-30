@@ -7,8 +7,8 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "2.3.1";
-  const APP_BUILD = "20261230.6";
+  const APP_VERSION = "2.3.2";
+  const APP_BUILD = "20261230.7";
 
   function useHkjcNaming() {
     return state.mode === "hkjc" || (state.mode === "elite" && state.eliteSub === "hkjc_only");
@@ -994,22 +994,30 @@
         <div class="hero-matchup">
           <div class="hero-team">
             <div class="hero-crest" style="background:${teamColorPair(dispHome, m.league_color)}">${esc(teamInitials(dispHome, m.home_en))}</div>
-            <div>
+            <div style="min-width:0">
               <div class="hero-team-title">${esc(dispHome)}</div>
-              <div class="hero-team-sub">${homeAlias ? `${esc(homeAlias)} · ` : ""}${esc(m.home_en || "")} ${m.home_rank ? `· 排名 #${esc(m.home_rank)}` : ""}</div>
+              ${
+                homeAlias || (m.home_en && m.home_en !== dispHome) || m.home_rank
+                  ? `<div class="hero-team-sub">${[homeAlias, m.home_en && m.home_en !== dispHome ? m.home_en : "", m.home_rank ? `排名 #${m.home_rank}` : ""].filter(Boolean).map(esc).join(" · ")}</div>`
+                  : ""
+              }
             </div>
           </div>
 
           <div class="hero-score-center tabular">
             <div class="hero-score-num">${centerMain}</div>
-            <div class="hero-xg-line">期望入球 xG ${pred.xg_home ?? "—"} : ${pred.xg_away ?? "—"}</div>
+            <div class="hero-xg-line">xG ${pred.xg_home ?? "—"} : ${pred.xg_away ?? "—"}</div>
           </div>
 
           <div class="hero-team is-away">
             <div class="hero-crest" style="background:${teamColorPair(dispAway)}">${esc(teamInitials(dispAway, m.away_en))}</div>
-            <div>
+            <div style="min-width:0">
               <div class="hero-team-title">${esc(dispAway)}</div>
-              <div class="hero-team-sub">${awayAlias ? `${esc(awayAlias)} · ` : ""}${m.away_rank ? `排名 #${esc(m.away_rank)} · ` : ""}${esc(m.away_en || "")}</div>
+              ${
+                awayAlias || (m.away_en && m.away_en !== dispAway) || m.away_rank
+                  ? `<div class="hero-team-sub">${[awayAlias, m.away_rank ? `排名 #${m.away_rank}` : "", m.away_en && m.away_en !== dispAway ? m.away_en : ""].filter(Boolean).map(esc).join(" · ")}</div>`
+                  : ""
+              }
             </div>
           </div>
         </div>

@@ -53,6 +53,100 @@ LEAGUE_ZH_MAP: Dict[int, Tuple[str, str, str]] = {
 
 FOCUS_LEAGUE_IDS = {2, 3, 39, 40, 61, 78, 88, 94, 98, 135, 140, 179, 188, 189, 292, 307, 848}
 
+TEAM_ZH_MAP: Dict[str, Tuple[str, str]] = {
+    "arsenal": ("阿仙奴", "阿森纳"),
+    "aston villa": ("阿士東維拉", "阿斯顿维拉"),
+    "bournemouth": ("般尼茅夫", "伯恩茅斯"),
+    "brentford": ("賓福特", "布伦特福德"),
+    "brighton": ("白禮頓", "布莱顿"),
+    "chelsea": ("車路士", "切尔西"),
+    "crystal palace": ("水晶宮", "水晶宫"),
+    "everton": ("愛華頓", "埃弗顿"),
+    "fulham": ("富咸", "富勒姆"),
+    "ipswich": ("葉士域治", "伊普斯维奇"),
+    "leicester": ("李斯特城", "莱斯特城"),
+    "liverpool": ("利物浦", "利物浦"),
+    "manchester city": ("曼城", "曼城"),
+    "manchester united": ("曼聯", "曼联"),
+    "newcastle": ("紐卡素", "纽卡斯尔联"),
+    "nottingham forest": ("諾定咸森林", "诺丁汉森林"),
+    "southampton": ("修咸頓", "南安普顿"),
+    "tottenham": ("熱刺", "热刺"),
+    "west ham": ("韋斯咸", "西汉姆联"),
+    "wolves": ("狼隊", "狼队"),
+    "wolverhampton": ("狼隊", "狼队"),
+    "leeds": ("列斯聯", "利兹联"),
+    "hull city": ("侯城", "赫尔城"),
+    "blackburn": ("布力般流浪", "布莱克本"),
+    "wrexham": ("域斯咸", "雷克瑟姆"),
+    "norwich": ("諾域治", "诺维奇"),
+    "charlton": ("查爾頓", "查尔顿"),
+    "sheffield wednesday": ("錫周三", "谢周三"),
+    "sheffield united": ("錫菲聯", "谢菲尔德联"),
+    "sunderland": ("新特蘭", "桑德兰"),
+    "burnley": ("般尼", "伯恩利"),
+    "middlesbrough": ("米杜士堡", "米德尔斯堡"),
+    "watford": ("屈福特", "沃特福德"),
+    "west brom": ("西布朗", "西布罗姆维奇"),
+    "coventry": ("高雲地利", "考文垂"),
+    "brisbane roar": ("布里斯本獅吼", "布里斯班狮吼"),
+    "perth glory": ("珀斯光榮", "珀斯光荣"),
+    "sydney": ("FC悉尼", "悉尼FC"),
+    "melbourne victory": ("墨爾本勝利", "墨尔本胜利"),
+    "melbourne city": ("墨爾本城", "墨尔本城"),
+    "adelaide united": ("阿德萊德聯", "阿德莱德联"),
+    "central coast mariners": ("中岸水手", "中央海岸水手"),
+    "wellington phoenix": ("威靈頓鳳凰", "惠灵顿凤凰"),
+    "western sydney wanderers": ("西悉尼流浪者", "西悉尼流浪者"),
+    "newcastle jets": ("紐卡素噴射機", "纽卡斯尔喷气机"),
+    "macarthur": ("麥克阿瑟FC", "麦克阿瑟FC"),
+    "auckland": ("奧克蘭FC", "奥克兰FC"),
+    "celtic": ("些路迪", "凯尔特人"),
+    "rangers": ("格拉斯哥流浪", "流浪者"),
+    "hearts": ("赫斯", "哈茨"),
+    "hibernian": ("喜伯年", "希伯尼安"),
+    "aberdeen": ("鴨巴甸", "阿伯丁"),
+    "benfica": ("賓菲加", "本菲卡"),
+    "porto": ("波圖", "波尔图"),
+    "sporting cp": ("士砵亭", "葡萄牙体育"),
+    "braga": ("布拉加", "布拉加"),
+    "casa pia": ("卡薩比亞", "卡萨比亚"),
+    "famalicao": ("法馬利卡奧", "法马利康"),
+    "barcelona": ("巴塞隆拿", "巴塞罗那"),
+    "real madrid": ("皇家馬德里", "皇家马德里"),
+    "atletico madrid": ("馬德里體育會", "马德里竞技"),
+    "bayern munich": ("拜仁慕尼黑", "拜仁慕尼黑"),
+    "borussia dortmund": ("多蒙特", "多特蒙德"),
+    "inter": ("國際米蘭", "国际米兰"),
+    "ac milan": ("AC米蘭", "AC米兰"),
+    "juventus": ("祖雲達斯", "尤文图斯"),
+    "napoli": ("拿玻里", "那不勒斯"),
+    "paris saint germain": ("巴黎聖日耳門", "巴黎圣日耳曼"),
+}
+
+
+def _localize_team_names(en_name: str) -> Tuple[str, str]:
+    """Return (hk_name, cn_name) for known clubs, preserving Women/女足 suffix cleanly."""
+    raw = str(en_name or "").strip()
+    if not raw:
+        return "", ""
+    low = raw.lower()
+    is_women = low.endswith(" w") or " women" in low or low.endswith(" fc w")
+    clean = low
+    for suf in (" fc w", " women", " w", " fc", " afc", " sc"):
+        if clean.endswith(suf):
+            clean = clean[: -len(suf)].strip()
+    for k, (hk, cn) in TEAM_ZH_MAP.items():
+        if clean == k or clean.startswith(k + " "):
+            return (f"{hk}女足", f"{cn}女足") if is_women else (hk, cn)
+    if is_women:
+        base = raw
+        for suf in (" FC W", " Women", " W"):
+            if base.endswith(suf):
+                base = base[: -len(suf)].strip()
+        return f"{base} 女足", f"{base} 女足"
+    return raw, raw
+
 BOOKMAKER_DISPLAY: Dict[str, str] = {
     "bet365": "Bet365",
     "pinnacle": "平博 Pinnacle",
@@ -632,17 +726,20 @@ class ApiFootballProvider:
                         }
                     ]
 
+            home_hk, home_cn = _localize_team_names(home_en)
+            away_hk, away_cn = _localize_team_names(away_en)
+
             m_obj: Dict[str, Any] = {
                 "id": mid,
                 "league_color": lg_color,
                 "league_cn": lg_cn,
                 "league_hk": lg_hk,
                 "league_en": lg_en,
-                "home_cn": home_en,
-                "home_hk": home_en,
+                "home_cn": home_cn,
+                "home_hk": home_hk,
                 "home_en": home_en,
-                "away_cn": away_en,
-                "away_hk": away_en,
+                "away_cn": away_cn,
+                "away_hk": away_hk,
                 "away_en": away_en,
                 "home_team_id": str(home_t.get("id") or ""),
                 "away_team_id": str(away_t.get("id") or ""),
