@@ -57,8 +57,32 @@ def _compact_detail_for_snapshot(det: dict) -> dict:
     return out
 
 
-def export_static_snapshot(max_details: int = 80, max_xinqiu: int = 10) -> str:
-    """Export real scraped overview + compact deep details for live/upcoming & cached matches into live_snapshot.js."""
+def export_static_snapshot(max_details: int = 80, max_xinqiu: int = 10, provider: str = "auto") -> str:
+    """Export real scraped overview + compact deep details into live_snapshot.js.
+    Automatically uses official API-Football v3 when API_FOOTBALL_KEY is configured.
+    """
+    af_key = os.environ.get("API_FOOTBALL_KEY", "").strip()
+    if provider == "api_football" or (provider == "auto" and af_key):
+        if not af_key:
+            raise RuntimeError("API_FOOTBALL_KEY environment variable is required for api_football provider.")
+        from api_football import ApiFootballProvider
+
+        af_host = os.environ.get("API_FOOTBALL_HOST", "v3.football.api-sports.io").strip()
+        max_pages = int(os.environ.get("API_FOOTBALL_MAX_ODDS_PAGES", "6"))
+        max_det = int(os.environ.get("API_FOOTBALL_MAX_DETAIL_MATCHES", "12"))
+        prov = ApiFootballProvider(api_key=af_key, host=af_host)
+        out_path, ov = prov.export_snapshot(
+            out_path=os.path.join(ROOT_DIR, "live_snapshot.js"),
+            max_odds_pages=max_pages,
+            max_detail_matches=max_det,
+        )
+        print(
+            f"[yuce][api-football] Exported {ov['counts']['total_outer']} matches "
+            f"(focus/HKJC {ov['counts']['hkjc_total']}, API requests used: {ov['requests_used']}).",
+            flush=True,
+        )
+        return out_path
+
     if not engine.matches:
         engine.sync_all_matches()
 
@@ -312,22 +336,18 @@ class YuceRequestHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Xinqiu / Titan007 + HKJC Live 1s Prediction Server")
+    parser = argparse.ArgumentParser(description="Yuce Live Snapshot Server (API-Football v3 / Titan007)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "18780")))
     parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--export-snapshot", action="store_true")
+    parser.add_argument("--provider", type=str, default="auto", choices=["auto", "api_football", "titan"])
     args = parser.parse_args()
 
     if args.export_snapshot:
-        print("[yuce] Exporting on-demand live snapshot...", flush=True)
+        print(f"[yuce] Exporting on-demand live snapshot (provider={args.provider})...", flush=True)
         t0 = time.time()
-        ov = engine.sync_all_matches()
-        out_file = export_static_snapshot()
-        print(
-            f"[yuce] Snapshot exported ({ov['counts']['total_outer']} outer, "
-            f"{ov['counts']['hkjc_total']} HKJC) to {out_file} in {time.time() - t0:.2f}s.",
-            flush=True,
-        )
+        out_file = export_static_snapshot(provider=args.provider)
+        print(f"[yuce] Snapshot exported to {out_file} in {time.time() - t0:.2f}s.", flush=True)
         return
 
     httpd = ThreadingHTTPServer((args.host, args.port), YuceRequestHandler)

@@ -2,6 +2,15 @@ name: Update Live Snapshot
 
 on:
   workflow_dispatch:
+    inputs:
+      max_detail_matches:
+        description: "API-Football 深度詳情場數（陣容/傷停/往績，免費版建議 8-12）"
+        required: false
+        default: "12"
+      max_odds_pages:
+        description: "API-Football 賠率分頁上限（每頁含多場多莊家水位）"
+        required: false
+        default: "6"
 
 permissions:
   contents: write
@@ -19,6 +28,10 @@ jobs:
           python-version: "3.12"
 
       - name: Export latest live_snapshot.js
+        env:
+          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
+          API_FOOTBALL_MAX_DETAIL_MATCHES: ${{ inputs.max_detail_matches || '12' }}
+          API_FOOTBALL_MAX_ODDS_PAGES: ${{ inputs.max_odds_pages || '6' }}
         run: python3 server.py --export-snapshot
 
       - name: Commit updated live_snapshot.js
